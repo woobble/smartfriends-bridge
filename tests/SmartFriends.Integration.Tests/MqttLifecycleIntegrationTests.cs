@@ -4,12 +4,18 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using MQTTnet;
 using MQTTnet.Protocol;
 using MQTTnet.Server;
 using SmartFriends.Api;
 using SmartFriends.Api.Models;
+using SmartFriends.Api.Models.Commands;
+using SmartFriends.Covers;
+using SmartFriends.Covers.Configuration;
+using SmartFriends.Covers.Persistence;
+using SmartFriends.Host;
 using SmartFriends.Mqtt;
 using SmartFriends.Mqtt.Models;
 using Xunit;
@@ -225,6 +231,107 @@ public sealed class MqttLifecycleIntegrationTests
         }
     }
 
+    [Fact]
+    public async Task MqttTimedCoverCommandsUseTheCoordinatorAndPublishItsEstimatedState()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await using var broker = await IsolatedBroker.StartAsync();
+        var dataPath = Path.Combine(Path.GetTempPath(), $"smartfriends-timed-lifecycle-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dataPath);
+        File.WriteAllText(Path.Combine(dataPath, BridgeMqttClient.DeviceMapFile), """
+            [{"Id":100,"Type":"cover","Class":"shutter","PositionTracking":{"Mode":"Timed","OpenDurationSeconds":10,"CloseDurationSeconds":12,"EndstopMarginSeconds":0}}]
+            """);
+
+        using var sessionClient = new FakeSessionClient(useRollingShutter: true);
+        using var session = new Session(Options.Create(new Configuration { RefreshIntervalSeconds = 3_600 }),
+            NullLogger<Session>.Instance, sessionClient);
+        var readiness = Channel.CreateUnbounded<bool>();
+        session.ReadinessChanged += (_, ready) => readiness.Writer.TryWrite(ready);
+        await session.StartAsync(cancellationToken);
+        Assert.True(await ReadReadinessAsync(readiness.Reader, expected: true, cancellationToken));
+
+        await using var coordinator = new TimedCoverCoordinator(new SessionCoverAdapter(session),
+            new PositionStateStore(dataPath, NullLogger<PositionStateStore>.Instance),
+            new CoverConfigurationLoader(NullLogger<CoverConfigurationLoader>.Instance),
+            dataPath, NullLogger<TimedCoverCoordinator>.Instance);
+        await coordinator.StartAsync(cancellationToken);
+
+        var mqttConfig = new MqttConfiguration
+        {
+            Enabled = true,
+            DataPath = dataPath,
+            BaseTopic = "bridge",
+            Server = IPAddress.Loopback.ToString(),
+            Port = broker.Port,
+            ProtocolVersion = "V500"
+        };
+        var mqttOptions = Options.Create(mqttConfig);
+        var mqtt = new BridgeMqttClient(mqttOptions, NullLogger<BridgeMqttClient>.Instance,
+            new TypeTemplateEngine(mqttOptions), coordinator);
+        await using var mqttLifetime = mqtt;
+        var service = new MqttClientService(NullLogger<MqttClientService>.Instance, session, mqttOptions, mqtt, coordinator);
+        await using var serviceLifetime = service;
+
+        try
+        {
+            using var observer = new MqttClientFactory().CreateMqttClient();
+            var messages = Channel.CreateUnbounded<ReceivedMessage>();
+            observer.ApplicationMessageReceivedAsync += args =>
+            {
+                messages.Writer.TryWrite(new ReceivedMessage(
+                    args.ApplicationMessage.Topic,
+                    Encoding.UTF8.GetString(args.ApplicationMessage.Payload.ToArray()),
+                    args.ApplicationMessage.Retain));
+                return Task.CompletedTask;
+            };
+            await observer.ConnectAsync(new MqttClientOptionsBuilder()
+                .WithTcpServer(IPAddress.Loopback.ToString(), broker.Port)
+                .WithClientId($"timed-lifecycle-observer-{Guid.NewGuid():N}")
+                .Build(), cancellationToken);
+            await SubscribeAsync(observer, cancellationToken);
+            var collector = new MessageCollector(messages.Reader);
+
+            await service.StartAsync(cancellationToken);
+            var discovery = await collector.ReadAsync("homeassistant/cover/sf_100/shutter/config", cancellationToken);
+            Assert.True(discovery.Retained);
+            Assert.Equal("online", (await collector.ReadAsync("bridge/bridge/state", cancellationToken, "online")).Payload);
+
+            Assert.True(await coordinator.CorrectPositionAsync(100, 25, cancellationToken));
+            var priorSmartFriendsCommands = sessionClient.SentCommands.Count;
+            using var publisher = new MqttClientFactory().CreateMqttClient();
+            await publisher.ConnectAsync(new MqttClientOptionsBuilder()
+                .WithTcpServer(IPAddress.Loopback.ToString(), broker.Port)
+                .WithClientId($"timed-lifecycle-publisher-{Guid.NewGuid():N}")
+                .Build(), cancellationToken);
+            await publisher.PublishAsync(new MqttApplicationMessageBuilder()
+                .WithTopic("bridge/sf_100/position/set")
+                .WithPayload("50")
+                .Build(), cancellationToken);
+
+            await WaitUntilAsync(() => coordinator.GetState(100) is
+            { Motion: SmartFriends.Covers.Models.CoverMotionState.Opening, TargetPosition: 50 });
+            await WaitUntilAsync(() => sessionClient.SentCommands.Count == priorSmartFriendsCommands + 1);
+            Assert.IsType<SetDeviceValue>(sessionClient.SentCommands.Last());
+            Assert.Equal("opening", (await collector.ReadAsync("bridge/sf_100/timed/state", cancellationToken,
+                payloadPredicate: payload => payload == "opening")).Payload);
+            var publishedPosition = double.Parse(
+                (await collector.ReadAsync("bridge/sf_100/timed/position", cancellationToken,
+                    payloadPredicate: payload => double.TryParse(payload, out var value) && value >= 25)).Payload,
+                System.Globalization.CultureInfo.InvariantCulture);
+            Assert.InRange(publishedPosition, 25, 50);
+
+            await publisher.DisconnectAsync(new MqttClientDisconnectOptions(), cancellationToken);
+            await observer.DisconnectAsync(new MqttClientDisconnectOptions(), cancellationToken);
+        }
+        finally
+        {
+            await service.StopAsync(CancellationToken.None);
+            await coordinator.StopAsync(CancellationToken.None);
+            await session.StopAsync(CancellationToken.None);
+            Directory.Delete(dataPath, recursive: true);
+        }
+    }
+
     private static async Task SubscribeAsync(IMqttClient client, CancellationToken cancellationToken)
     {
         var options = new MqttClientSubscribeOptionsBuilder()
@@ -246,11 +353,17 @@ public sealed class MqttLifecycleIntegrationTests
     {
         private readonly List<ReceivedMessage> _bufferedMessages = [];
 
-        public async Task<ReceivedMessage> ReadAsync(string topic, CancellationToken cancellationToken, string? payload = null)
+        public async Task<ReceivedMessage> ReadAsync(
+            string topic,
+            CancellationToken cancellationToken,
+            string? payload = null,
+            Func<string, bool>? payloadPredicate = null)
         {
             while (true)
             {
-                var match = _bufferedMessages.FindIndex(message => message.Topic == topic && (payload == null || message.Payload == payload));
+                var match = _bufferedMessages.FindIndex(message => message.Topic == topic
+                    && (payload == null || message.Payload == payload)
+                    && (payloadPredicate?.Invoke(message.Payload) ?? true));
                 if (match >= 0)
                 {
                     var message = _bufferedMessages[match];
@@ -291,6 +404,16 @@ public sealed class MqttLifecycleIntegrationTests
             var value = await readiness.ReadAsync(cancellationToken).AsTask()
                 .WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
             if (value == expected) return value;
+        }
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (!condition())
+        {
+            if (DateTime.UtcNow >= deadline) throw new TimeoutException("The timed cover state did not reach the expected value.");
+            await Task.Delay(5, TestContext.Current.CancellationToken);
         }
     }
 

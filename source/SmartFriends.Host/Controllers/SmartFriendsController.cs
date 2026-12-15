@@ -2,7 +2,10 @@
 using SmartFriends.Api;
 using SmartFriends.Api.Models;
 using SmartFriends.Api.Models.Commands;
+using SmartFriends.Covers.Contracts;
+using SmartFriends.Covers.Models;
 using System.Net;
+using System.Globalization;
 using System.Text.RegularExpressions;
 
 namespace SmartFriends.Host.Controllers;
@@ -14,11 +17,13 @@ public class SmartFriendsController : ControllerBase
 {
     private readonly ILogger<SmartFriendsController> _logger;
     private readonly Session _session;
+    private readonly ITimedCoverService _covers;
 
-    public SmartFriendsController(ILogger<SmartFriendsController> logger, Session session)
+    public SmartFriendsController(ILogger<SmartFriendsController> logger, Session session, ITimedCoverService covers)
     {
         _logger = logger;
         _session = session;
+        _covers = covers;
     }
 
     [HttpGet]
@@ -48,6 +53,50 @@ public class SmartFriendsController : ControllerBase
         return device;
     }
 
+    [HttpGet("~/covers")]
+    public IReadOnlyList<TimedCoverSnapshot> Covers() => _covers.GetStates();
+
+    [HttpGet("~/covers/{id:int}")]
+    public ActionResult<TimedCoverSnapshot> Cover(int id)
+    {
+        var state = _covers.GetState(id);
+        return state == null ? NotFound() : Ok(state);
+    }
+
+    [HttpPost("~/covers/{id:int}/position/{position}")]
+    public async Task<IActionResult> CorrectCoverPosition(int id, string position, CancellationToken cancellationToken)
+    {
+        if (!_covers.IsManaged(id)) return NotFound();
+        if (!_covers.IsTimedCover(id)) return Conflict(_covers.GetConfigurationError(id) ?? "Timed cover configuration is invalid.");
+        if (!double.TryParse(position, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
+            || !double.IsFinite(value) || value is < 0 or > 100)
+        {
+            return BadRequest("Position must be a finite number from 0 to 100 percent.");
+        }
+
+        if (!await _covers.CorrectPositionAsync(id, value, cancellationToken))
+            return Conflict("Position correction was rejected. Stop the cover before correcting its position.");
+        return Ok(_covers.GetState(id));
+    }
+
+    [HttpPost("~/covers/{id:int}/calibrate/{endpoint}")]
+    public async Task<IActionResult> CalibrateCover(int id, string endpoint, CancellationToken cancellationToken)
+    {
+        if (!_covers.IsManaged(id)) return NotFound();
+        if (!_covers.IsTimedCover(id)) return Conflict(_covers.GetConfigurationError(id) ?? "Timed cover configuration is invalid.");
+        var coverEndpoint = endpoint.ToLowerInvariant() switch
+        {
+            "open" => CoverEndpoint.Open,
+            "closed" or "close" => CoverEndpoint.Closed,
+            _ => (CoverEndpoint?)null
+        };
+        if (coverEndpoint == null) return BadRequest("Endpoint must be 'open' or 'closed'.");
+
+        if (!await _covers.CalibrateToEndstopAsync(id, coverEndpoint.Value, cancellationToken))
+            return Conflict(_covers.GetConfigurationError(id) ?? "Endstop calibration could not be started.");
+        return Accepted(_covers.GetState(id));
+    }
+
     [HttpGet("{id}/{kind?}")]
     public async Task GetImage(int id, string kind = "camera", CancellationToken cancellationToken = default)
     {
@@ -72,6 +121,9 @@ public class SmartFriendsController : ControllerBase
         }
 
         _logger.LogInformation("Set: {DeviceId}: {Value}", id, value);
+
+        if (_covers.IsManaged(id))
+            return await _covers.HandleCommandAsync(id, kind, value, cancellationToken);
 
         var values = Regex.Split(value, "[^\\d]+");
         if (values.Length == 3)

@@ -13,6 +13,15 @@ public class TypeTemplateEngine
 
     private static readonly Regex DeviceIdRegEx = new Regex(@"(?<!\{)(\{deviceId\})(?!>\})", RegexOptions.IgnoreCase);
     private static readonly Regex BaseTopcRegEx = new Regex(@"(?<!\{)(\{baseTopic\})(?!>\})", RegexOptions.IgnoreCase);
+    private static readonly HashSet<string> TimedCoverOverrideKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "name",
+        "icon",
+        "entity_category",
+        "entity_picture",
+        "enabled_by_default",
+        "suggested_display_precision"
+    };
 
     private readonly TypeTemplate[] _templates;
     private readonly string _baseTopic;
@@ -115,6 +124,15 @@ public class TypeTemplateEngine
         var template = GetTemplate(map);
         Merge(payload, template, deviceId);
         Merge(payload, map.Parameters, deviceId);
+    }
+
+    public void MergeTimedCoverOverrides(JObject payload, DeviceMap map, string deviceId)
+    {
+        if (map.Parameters == null) return;
+        var overrides = map.Parameters
+            .Where(x => TimedCoverOverrideKeys.Contains(x.Key))
+            .ToDictionary(x => x.Key, x => x.Value, StringComparer.OrdinalIgnoreCase);
+        Merge(payload, overrides, deviceId);
     }
 
     private Dictionary<string, object>? GetTemplate(DeviceMap map)

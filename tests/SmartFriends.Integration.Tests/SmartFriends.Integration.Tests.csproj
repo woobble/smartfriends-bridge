@@ -14,5 +14,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../source/SmartFriends.Mqtt/SmartFriends.Mqtt.csproj" />
+    <ProjectReference Include="../../source/SmartFriends.Host/SmartFriends.Host.csproj" />
   </ItemGroup>
 </Project>

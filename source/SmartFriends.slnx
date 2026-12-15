@@ -3,9 +3,11 @@
     <File Path="../README.md" />
   </Folder>
   <Project Path="SmartFriends.Api/SmartFriends.Api.csproj" />
+  <Project Path="SmartFriends.Covers/SmartFriends.Covers.csproj" />
   <Project Path="SmartFriends.Host/SmartFriends.Host.csproj" DefaultStartup="true" />
   <Project Path="SmartFriends.Mqtt/SmartFriends.Mqtt.csproj" />
   <Project Path="../tests/SmartFriends.Api.Tests/SmartFriends.Api.Tests.csproj" />
+  <Project Path="../tests/SmartFriends.Covers.Tests/SmartFriends.Covers.Tests.csproj" />
   <Project Path="../tests/SmartFriends.Mqtt.Tests/SmartFriends.Mqtt.Tests.csproj" />
   <Project Path="../tests/SmartFriends.Integration.Tests/SmartFriends.Integration.Tests.csproj" />
 </Solution>

@@ -97,6 +97,64 @@ Discovery, attributes, device states, availability, and the Last Will use retain
 
 SmartFriends TLS uses the bundled CA certificate and verifies the configured host name. MQTT TLS retains the existing compatibility behavior that permits untrusted broker certificates; configure the broker on a trusted network if using this option.
 
+### Native and timed cover tracking
+
+Cover tracking is selected per `deviceMap.json` entry. Existing entries that omit `PositionTracking` keep native behavior: the bridge publishes SmartFriends position feedback and applies the existing native position inversion. This is the right mode for bidirectional motors with genuine position feedback. Timed tracking is opt-in and must only be enabled for a motor whose position is estimated from measured travel time.
+
+Add a `PositionTracking` object to each timed cover mapping. The durations below are examples only; measure opening and closing times independently for every motor.
+
+```json
+[
+  {
+    "Id": 6726,
+    "Type": "cover",
+    "Class": "shutter",
+    "PositionTracking": {
+      "Mode": "Timed",
+      "OpenDurationSeconds": 24.5,
+      "CloseDurationSeconds": 22.8,
+      "EndstopMarginSeconds": 1.0,
+      "UpdateIntervalMilliseconds": 500
+    }
+  }
+]
+```
+
+`OpenDurationSeconds` and `CloseDurationSeconds` are required, finite values greater than zero and at most one hour. `EndstopMarginSeconds` defaults to 1 second and is limited to 0 through 60 seconds. It is added only to full endpoint runs so the motor can reach its hardware endstop before the bridge sends Stop. `UpdateIntervalMilliseconds` defaults to 500 and is limited to 100 through 60,000 milliseconds. The bridge validates the required `Up`, `Down`, and `Stop` commands from the SmartFriends device definition. A missing command or invalid configuration is reported as a diagnostic; the bridge does not infer timed mode from missing position feedback.
+
+Measure a motor by timing a full open run and a full close run separately, from an observed hardware endstop to the opposite endstop. Use several runs under normal load and choose representative durations. Keep the motor's physical endstop protection enabled. A successful SmartFriends command transmission does not prove that the motor moved or reached an endpoint.
+
+The `position_confidence` MQTT attribute and REST `confidence` field distinguish these cases:
+
+| Value | Meaning |
+| --- | --- |
+| `unknown` | No usable position estimate is available. |
+| `estimated` | Position is calculated from elapsed movement time and the configured travel duration. |
+| `manually_corrected` | An operator set the position after checking the physical cover. |
+| `uncertain` | An interruption, ambiguous command result, or calibration change means the stored estimate may be stale. |
+
+For an unknown estimate, the bridge clears the retained virtual position value and publishes `None` on the MQTT state topic, which Home Assistant treats as an unknown state.
+
+The bridge uses Home Assistant coordinates internally: 0 is closed and 100 is open. It preserves fractional position while estimating motion and publishes one decimal place. Timed cover MQTT discovery uses virtual topics so the native position template and its inversion cannot alter the estimate:
+
+| Purpose | Topic |
+| --- | --- |
+| Estimated position | `{BaseTopic}/sf_{id}/timed/position` |
+| Motion state | `{BaseTopic}/sf_{id}/timed/state` |
+| Confidence and diagnostics | `{BaseTopic}/sf_{id}/timed/attributes` |
+| Open, close, and stop commands | `{BaseTopic}/sf_{id}/rollingShutter/set` |
+| Set position | `{BaseTopic}/sf_{id}/position/set` |
+
+Timed covers retain the existing discovery identity and device identifier. Mapping parameters for safe presentation fields such as `name`, `icon`, `entity_category`, and `entity_picture` are applied. Parameters that change command topics, position topics, payloads, or position templates are ignored for timed covers so the estimate remains in Home Assistant coordinates. Native mappings still use the full existing template and override behavior.
+
+The REST API exposes `GET /covers` and `GET /covers/{id}` for timed-cover snapshots. The existing `/set/{id}/{kind}/{value}` route also controls timed covers, including `up`, `down`, `stop`, and `position/{value}` commands. For example, `GET /set/6726/position/50` moves to an estimated 50% target. `POST /covers/{id}/position/{position}` records a manual correction without moving the motor; first stop and physically check the cover, then enter its observed position. `POST /covers/{id}/calibrate/open` or `/covers/{id}/calibrate/closed` explicitly runs the motor to that hardware endstop using the configured travel duration and margin. Calibration status records completion of the timed run and Stop transmission, not sensor-confirmed endpoint feedback.
+
+Timed positions and travel-configuration fingerprints are stored atomically in `positions.json` under `Mqtt:DataPath`. Stationary estimates are restored after restart. An interrupted or uncertain operation is restored as uncertain and is never extrapolated across downtime or replayed. A change to tracking mode or measured durations invalidates the prior estimate. Use a manual correction after checking the cover or run an explicit endstop calibration before requesting an intermediate position.
+
+The scheduler is independent of MQTT connectivity, so a broker outage does not cancel an in-progress timed stop. If the SmartFriends session disconnects during motion, the bridge marks the position uncertain and cancels its scheduled stop because it cannot guarantee transmission. It does not resume motion or replay commands when connectivity returns. A best-effort Stop is sent for active movement during graceful bridge shutdown; hardware endstops remain essential if the bridge, network, or box becomes unavailable.
+
+Timed positions are estimates and can drift due to motor latency, missed radio commands, nonlinear travel, load or temperature changes, physical remote-control actions, and network interruptions. SmartFriends may report command values without revealing when or how far a motor moved. A recent value matching a command sent by the bridge can be indistinguishable from a physical remote action and may not be detected as a separate movement. Recheck and correct the position when the estimate no longer matches the cover. Do not treat time-based estimation as a safety mechanism or as a replacement for motor endstops.
+
 **Extra API parameters**:
 In order to find these values, simply open the Smart Friends App and go to the information page as illustrated:
 

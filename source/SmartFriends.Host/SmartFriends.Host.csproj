@@ -26,6 +26,7 @@
 
 	<ItemGroup>
 		<ProjectReference Include="..\SmartFriends.Api\SmartFriends.Api.csproj" />
+		<ProjectReference Include="..\SmartFriends.Covers\SmartFriends.Covers.csproj" />
 		<ProjectReference Include="..\SmartFriends.Mqtt\SmartFriends.Mqtt.csproj" />
 	</ItemGroup>
 

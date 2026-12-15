@@ -1,0 +1,1427 @@
+using System.Globalization;
+using System.Threading.Channels;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using SmartFriends.Api.Models;
+using SmartFriends.Covers.Configuration;
+using SmartFriends.Covers.Contracts;
+using SmartFriends.Covers.Models;
+using SmartFriends.Covers.Persistence;
+using SmartFriends.Covers.Positioning;
+
+namespace SmartFriends.Covers;
+
+public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, IAsyncDisposable
+{
+    private sealed class Runtime(TimedCoverSettings settings)
+    {
+        public readonly TimedCoverSettings Settings = settings;
+        public readonly SemaphoreSlim Gate = new(1, 1);
+        public readonly object StateLock = new();
+        public double? Position;
+        public double? StartPosition;
+        public double? TargetPosition;
+        public CoverMotionState Motion = CoverMotionState.Unknown;
+        public CoverPositionConfidence Confidence = CoverPositionConfidence.Unknown;
+        public long StartTimestamp;
+        public TimeSpan ScheduledDuration;
+        public DateTimeOffset LastUpdated;
+        public DateTimeOffset? LastPositionCorrection;
+        public DateTimeOffset? LastEndstopCalibration;
+        public bool CalibrationInProgress;
+        public string? Diagnostic;
+        public string? MotorKind;
+        public int MotorDeviceId;
+        public IReadOnlyDictionary<long, string> MotorCommandNames = new Dictionary<long, string>();
+        public long Generation;
+        public CancellationTokenSource? OperationCancellation;
+        public Task? OperationTask;
+        public readonly Dictionary<string, long> ExpectedCommandEchoes = new(StringComparer.OrdinalIgnoreCase);
+        public long LastValueTimestamp;
+        public int LastCounter;
+        public string? LastExternalCommand;
+        public readonly List<Task> OperationTasks = [];
+    }
+
+    private sealed record DeviceUpdateWorkItem(DeviceValue Value, long SessionEpoch);
+
+    private readonly ISmartFriendsCoverSession _session;
+    private readonly PositionStateStore _stateStore;
+    private readonly ILogger<TimedCoverCoordinator> _logger;
+    private readonly TimeProvider _timeProvider;
+    private readonly IReadOnlyDictionary<int, CoverDeviceConfiguration> _configurations;
+    private readonly Dictionary<int, Runtime> _runtimes = [];
+    private readonly Channel<DeviceUpdateWorkItem> _deviceUpdates = Channel.CreateBounded<DeviceUpdateWorkItem>(
+        new BoundedChannelOptions(256)
+        {
+            FullMode = BoundedChannelFullMode.Wait,
+            SingleReader = true,
+            SingleWriter = false
+        });
+    private readonly object _pendingPersistenceLock = new();
+    private readonly Dictionary<int, string> _pendingPersistence = [];
+    private readonly SemaphoreSlim _persistenceSignal = new(0, 1);
+    private readonly SemaphoreSlim _persistenceWriteGate = new(1, 1);
+    private CancellationTokenSource? _stopping;
+    private Task? _deviceUpdateTask;
+    private Task? _persistenceTask;
+    private int _sessionEpoch;
+    private int _started;
+    private int _stoppingRequested;
+
+    public event EventHandler<TimedCoverSnapshot>? StateChanged;
+
+    public TimedCoverCoordinator(
+        ISmartFriendsCoverSession session,
+        PositionStateStore stateStore,
+        CoverConfigurationLoader configurationLoader,
+        string dataPath,
+        ILogger<TimedCoverCoordinator> logger,
+        TimeProvider? timeProvider = null)
+    {
+        _session = session;
+        _stateStore = stateStore;
+        _logger = logger;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _configurations = configurationLoader.Load(dataPath);
+
+        foreach (var configuration in _configurations.Values.Where(x => x.IsValidTimed))
+            _runtimes.Add(configuration.DeviceId, new Runtime(configuration.TimedSettings!)
+            {
+                LastUpdated = _timeProvider.GetUtcNow(),
+                Diagnostic = "SmartFriends device capabilities have not been checked yet."
+            });
+
+        foreach (var configuration in _configurations.Values.Where(x => x.Error != null))
+            _logger.LogError("{CoverConfigurationError}", configuration.Error);
+    }
+
+    public async Task StartAsync(CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref _stoppingRequested) != 0)
+            throw new InvalidOperationException("A stopped timed cover coordinator cannot be started again.");
+        if (Interlocked.Exchange(ref _started, 1) != 0) return;
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var stored = await _stateStore.LoadAsync(cancellationToken);
+        RestoreState(stored);
+        if (stored.Error != null)
+        {
+            foreach (var runtime in _runtimes.Values)
+                runtime.Diagnostic = stored.Error;
+        }
+        if (stored.Error == null)
+        {
+            foreach (var configuration in _configurations.Values.Where(x => x.Error == null))
+            {
+                if (!stored.InvalidDeviceIds.Contains(configuration.DeviceId)
+                    && stored.Devices.ContainsKey(configuration.DeviceId)
+                    && (!stored.ConfigurationFingerprints.TryGetValue(configuration.DeviceId, out var previous)
+                        || !string.Equals(previous, configuration.ConfigurationFingerprint, StringComparison.Ordinal))
+                    && _runtimes.TryGetValue(configuration.DeviceId, out var runtime))
+                {
+                    lock (runtime.StateLock)
+                    {
+                        runtime.Motion = CoverMotionState.Uncertain;
+                        runtime.Confidence = CoverPositionConfidence.Uncertain;
+                        runtime.TargetPosition = null;
+                        runtime.CalibrationInProgress = false;
+                        runtime.LastEndstopCalibration = null;
+                        runtime.Diagnostic = "Timed cover mode or travel calibration changed; correct the position or recalibrate at an endstop.";
+                        runtime.LastUpdated = _timeProvider.GetUtcNow();
+                    }
+
+                    await PersistAsync(runtime, cancellationToken, allowReplaceCorrupt: false);
+                }
+            }
+
+            await _stateStore.SaveConfigurationFingerprintsAsync(
+                _configurations.Values.Where(x => x.Error == null).ToDictionary(x => x.DeviceId, x => x.ConfigurationFingerprint),
+                cancellationToken);
+        }
+
+        _stopping = new CancellationTokenSource();
+        _session.DeviceUpdated += SessionDeviceUpdated;
+        _session.ReadinessChanged += SessionReadinessChanged;
+        _session.StateChanged += SessionStateChanged;
+        _deviceUpdateTask = ProcessDeviceUpdatesAsync(_stopping.Token);
+        _persistenceTask = ProcessPersistenceQueueAsync(_stopping.Token);
+        if (_session.Ready) ReconcileMotorCommands(_session.GetDeviceMastersSnapshot(), force: true);
+    }
+
+    public bool IsManaged(int deviceId) =>
+        _configurations.TryGetValue(deviceId, out var configuration) && configuration.IsManaged;
+
+    public bool IsTimedCover(int deviceId)
+    {
+        return _runtimes.ContainsKey(deviceId);
+    }
+
+    public string? GetConfigurationError(int deviceId)
+    {
+        if (_configurations.TryGetValue(deviceId, out var configuration) && configuration.Error != null)
+            return configuration.Error;
+        if (!_runtimes.TryGetValue(deviceId, out var runtime)) return null;
+        lock (runtime.StateLock) return runtime.Diagnostic;
+    }
+
+    public TimedCoverSnapshot? GetState(int deviceId)
+    {
+        if (_runtimes.TryGetValue(deviceId, out var runtime)) return CreateSnapshot(runtime);
+        if (!_configurations.TryGetValue(deviceId, out var configuration) || !configuration.IsManaged) return null;
+        return new TimedCoverSnapshot(
+            deviceId, null, CoverMotionState.Unknown, CoverPositionConfidence.Unknown, null,
+            false, null, null, configuration.Error, _timeProvider.GetUtcNow());
+    }
+
+    public IReadOnlyList<TimedCoverSnapshot> GetStates() =>
+        _configurations.Values.Where(x => x.IsManaged).OrderBy(x => x.DeviceId)
+            .Select(x => GetState(x.DeviceId)!).ToArray();
+
+    public async Task<bool> HandleCommandAsync(int deviceId, string? kind, string payload, CancellationToken cancellationToken = default)
+    {
+        if (Volatile.Read(ref _stoppingRequested) != 0) return false;
+        if (!_runtimes.TryGetValue(deviceId, out var runtime)) return false;
+        if (string.IsNullOrWhiteSpace(payload)) return false;
+        var command = payload.Trim();
+
+        if (string.Equals(kind, "position", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!TryParsePosition(command, out var target)) return false;
+            return await SetTargetAsync(runtime, target, cancellationToken);
+        }
+
+        lock (runtime.StateLock)
+        {
+            if (kind != null
+                && !string.Equals(kind, runtime.MotorKind, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(kind, "rollingShutter", StringComparison.OrdinalIgnoreCase)) return false;
+        }
+
+        if (EqualsAny(command, "up", "open")) return await MoveToEndpointAsync(runtime, CoverEndpoint.Open, cancellationToken, explicitCalibration: false);
+        if (EqualsAny(command, "down", "close", "closed")) return await MoveToEndpointAsync(runtime, CoverEndpoint.Closed, cancellationToken, explicitCalibration: false);
+        if (EqualsAny(command, "stop", "stopped")) return await StopAsync(runtime, cancellationToken, shutdown: false);
+        return false;
+    }
+
+    public async Task<bool> CorrectPositionAsync(int deviceId, double position, CancellationToken cancellationToken = default)
+    {
+        if (Volatile.Read(ref _stoppingRequested) != 0) return false;
+        if (!_runtimes.TryGetValue(deviceId, out var runtime) || !IsValidPosition(position)) return false;
+        await runtime.Gate.WaitAsync(cancellationToken);
+        try
+        {
+            lock (runtime.StateLock)
+            {
+                if (IsMoving(runtime.Motion)) return false;
+            }
+
+            var now = _timeProvider.GetUtcNow();
+            double? previousPosition;
+            CoverMotionState previousMotion;
+            CoverPositionConfidence previousConfidence;
+            DateTimeOffset? previousCorrection;
+            DateTimeOffset previousUpdated;
+            string? previousDiagnostic;
+            lock (runtime.StateLock)
+            {
+                previousPosition = runtime.Position;
+                previousMotion = runtime.Motion;
+                previousConfidence = runtime.Confidence;
+                previousCorrection = runtime.LastPositionCorrection;
+                previousUpdated = runtime.LastUpdated;
+                previousDiagnostic = runtime.Diagnostic;
+                runtime.Position = position;
+                runtime.StartPosition = null;
+                runtime.TargetPosition = null;
+                runtime.Motion = position == 0 ? CoverMotionState.Closed
+                    : position == 100 ? CoverMotionState.Open : CoverMotionState.Stopped;
+                runtime.Confidence = CoverPositionConfidence.ManuallyCorrected;
+                runtime.LastPositionCorrection = now;
+                runtime.LastUpdated = now;
+                runtime.Diagnostic = null;
+                runtime.LastExternalCommand = null;
+            }
+
+            try
+            {
+                await PersistAsync(runtime, cancellationToken, allowReplaceCorrupt: true);
+            }
+            catch (Exception exception)
+            {
+                lock (runtime.StateLock)
+                {
+                    runtime.Position = previousPosition;
+                    runtime.Motion = previousMotion;
+                    runtime.Confidence = previousConfidence;
+                    runtime.LastPositionCorrection = previousCorrection;
+                    runtime.LastUpdated = previousUpdated;
+                    runtime.Diagnostic = previousDiagnostic;
+                }
+                if (exception is not OperationCanceledException)
+                    _logger.LogError(exception, "Unable to persist manual position correction for timed cover {DeviceId}.", deviceId);
+                if (exception is OperationCanceledException && cancellationToken.IsCancellationRequested) throw;
+                return false;
+            }
+            RaiseStateChanged(runtime);
+            return true;
+        }
+        finally
+        {
+            runtime.Gate.Release();
+        }
+    }
+
+    public Task<bool> CalibrateToEndstopAsync(int deviceId, CoverEndpoint endpoint, CancellationToken cancellationToken = default) =>
+        Volatile.Read(ref _stoppingRequested) == 0 && _runtimes.TryGetValue(deviceId, out var runtime)
+            ? MoveToEndpointAsync(runtime, endpoint, cancellationToken, explicitCalibration: true)
+            : Task.FromResult(false);
+
+    private async Task<bool> MoveToEndpointAsync(
+        Runtime runtime,
+        CoverEndpoint endpoint,
+        CancellationToken cancellationToken,
+        bool explicitCalibration)
+    {
+        if (Volatile.Read(ref _stoppingRequested) != 0) return false;
+        if (!TryGetMotorKind(runtime, out var motorKind) || !_session.Ready) return false;
+        await runtime.Gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (!_session.Ready || !TryGetMotorKind(runtime, out motorKind)) return false;
+            var target = endpoint == CoverEndpoint.Open ? 100d : 0d;
+            var current = GetCurrentPosition(runtime);
+            bool alreadyMovingToTarget;
+            bool alreadyAtTarget;
+            lock (runtime.StateLock)
+            {
+                alreadyMovingToTarget = IsMoving(runtime.Motion) && runtime.TargetPosition == target;
+                alreadyAtTarget = runtime.Motion is CoverMotionState.Open or CoverMotionState.Closed
+                    && runtime.Position == target;
+            }
+
+            if (!explicitCalibration && (alreadyMovingToTarget || alreadyAtTarget)) return true;
+            if (current != null && !explicitCalibration && Math.Abs(target - current.Value) < 0.0001)
+                return true;
+
+            var direction = endpoint == CoverEndpoint.Open ? CoverMotionState.Opening : CoverMotionState.Closing;
+            var fullTravelSeconds = endpoint == CoverEndpoint.Open
+                ? runtime.Settings.OpenDurationSeconds
+                : runtime.Settings.CloseDurationSeconds;
+            var travel = current == null
+                ? TimeSpan.FromSeconds(fullTravelSeconds)
+                : TimedCoverEstimator.GetTravelDuration(current.Value, target, fullTravelSeconds);
+            travel += TimeSpan.FromSeconds(runtime.Settings.EndstopMarginSeconds);
+
+            return await StartMovementLockedAsync(runtime, motorKind, direction, current, target, travel, cancellationToken, explicitCalibration);
+        }
+        finally
+        {
+            runtime.Gate.Release();
+        }
+    }
+
+    private async Task<bool> SetTargetAsync(Runtime runtime, double target, CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref _stoppingRequested) != 0) return false;
+        if (!IsValidPosition(target) || !TryGetMotorKind(runtime, out var motorKind) || !_session.Ready) return false;
+        if (target == 100) return await MoveToEndpointAsync(runtime, CoverEndpoint.Open, cancellationToken, explicitCalibration: false);
+        if (target == 0) return await MoveToEndpointAsync(runtime, CoverEndpoint.Closed, cancellationToken, explicitCalibration: false);
+
+        await runtime.Gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (!_session.Ready || !TryGetMotorKind(runtime, out motorKind)) return false;
+            var current = GetCurrentPosition(runtime);
+            if (current == null) return false;
+
+            bool sameTarget;
+            bool moving;
+            CoverMotionState existingDirection;
+            CoverPositionConfidence confidence;
+            double? startPosition;
+            long startTimestamp;
+            lock (runtime.StateLock)
+            {
+                sameTarget = runtime.TargetPosition == target;
+                moving = IsMoving(runtime.Motion);
+                existingDirection = runtime.Motion;
+                confidence = runtime.Confidence;
+                startPosition = runtime.StartPosition;
+                startTimestamp = runtime.StartTimestamp;
+            }
+
+            if (confidence is CoverPositionConfidence.Unknown or CoverPositionConfidence.Uncertain) return false;
+            if (moving && sameTarget) return true;
+            if (Math.Abs(current.Value - target) < 0.0001)
+            {
+                if (!moving) return true;
+                return await StopLockedAsync(runtime, cancellationToken, shutdown: false);
+            }
+
+            var direction = target > current.Value ? CoverMotionState.Opening : CoverMotionState.Closing;
+            if (moving && direction == existingDirection && startPosition != null)
+            {
+                var elapsed = Math.Max(0, _timeProvider.GetElapsedTime(startTimestamp).TotalSeconds);
+                var fullTravel = direction == CoverMotionState.Opening
+                    ? runtime.Settings.OpenDurationSeconds
+                    : runtime.Settings.CloseDurationSeconds;
+                var duration = TimedCoverEstimator.GetTravelDuration(startPosition.Value, target, fullTravel);
+                if (duration.TotalSeconds <= elapsed)
+                    return await StopLockedAsync(runtime, cancellationToken, shutdown: false);
+
+                double? previousTarget;
+                TimeSpan previousDuration;
+                lock (runtime.StateLock)
+                {
+                    previousTarget = runtime.TargetPosition;
+                    previousDuration = runtime.ScheduledDuration;
+                    runtime.TargetPosition = target;
+                    runtime.ScheduledDuration = duration;
+                    runtime.LastUpdated = _timeProvider.GetUtcNow();
+                    runtime.Diagnostic = null;
+                }
+                try
+                {
+                    await PersistAsync(runtime, cancellationToken, allowReplaceCorrupt: true);
+                }
+                catch
+                {
+                    lock (runtime.StateLock)
+                    {
+                        runtime.TargetPosition = previousTarget;
+                        runtime.ScheduledDuration = previousDuration;
+                    }
+                    throw;
+                }
+
+                RestartMovementTaskLocked(runtime, motorKind);
+                RaiseStateChanged(runtime);
+                return true;
+            }
+
+            var travelDuration = TimedCoverEstimator.GetTravelDuration(current.Value, target,
+                direction == CoverMotionState.Opening ? runtime.Settings.OpenDurationSeconds : runtime.Settings.CloseDurationSeconds);
+            return await StartMovementLockedAsync(runtime, motorKind, direction, current, target, travelDuration, cancellationToken);
+        }
+        finally
+        {
+            runtime.Gate.Release();
+        }
+    }
+
+    private async Task<bool> StartMovementLockedAsync(
+        Runtime runtime,
+        string motorKind,
+        CoverMotionState direction,
+        double? startingPosition,
+        double target,
+        TimeSpan duration,
+        CancellationToken cancellationToken,
+        bool endstopCalibration = false)
+    {
+        CoverMotionState previousMotion;
+        CoverPositionConfidence previousConfidence;
+        lock (runtime.StateLock)
+        {
+            previousMotion = runtime.Motion;
+            previousConfidence = runtime.Confidence;
+        }
+        var previousMovementWasActive = IsMoving(previousMotion);
+        CancelOperation(runtime);
+        var startTimestamp = _timeProvider.GetTimestamp();
+        var now = _timeProvider.GetUtcNow();
+        long generation;
+        lock (runtime.StateLock)
+        {
+            generation = ++runtime.Generation;
+            runtime.StartPosition = startingPosition;
+            runtime.Position = startingPosition;
+            runtime.TargetPosition = target;
+            runtime.StartTimestamp = startTimestamp;
+            runtime.ScheduledDuration = duration;
+            runtime.CalibrationInProgress = endstopCalibration;
+            runtime.Motion = direction;
+            runtime.Confidence = startingPosition == null ? CoverPositionConfidence.Unknown : CoverPositionConfidence.Estimated;
+            runtime.LastUpdated = now;
+            runtime.Diagnostic = endstopCalibration
+                ? $"Endstop calibration to the {(target == 100 ? "open" : "closed")} endstop is in progress; position remains an estimate."
+                : null;
+            runtime.LastExternalCommand = null;
+        }
+
+        try
+        {
+            await PersistAsync(runtime, cancellationToken, allowReplaceCorrupt: true);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            await HandleUnpersistedMovementAsync(runtime, motorKind, startingPosition,
+                previousMotion, previousConfidence, previousMovementWasActive);
+            throw;
+        }
+        catch (Exception exception)
+        {
+            await HandleUnpersistedMovementAsync(runtime, motorKind, startingPosition,
+                previousMotion, previousConfidence, previousMovementWasActive);
+            _logger.LogError(exception, "Refusing to move timed cover {DeviceId} because its in-progress state could not be persisted.", runtime.Settings.DeviceId);
+            return false;
+        }
+
+        lock (runtime.StateLock)
+        {
+            runtime.ExpectedCommandEchoes[direction == CoverMotionState.Opening ? "Up" : "Down"] =
+                AddTimestampDuration(_timeProvider.GetTimestamp(), TimeSpan.FromSeconds(30));
+        }
+
+        bool sent;
+        try
+        {
+            sent = await SendBoundedAsync(runtime.Settings.DeviceId, motorKind,
+                direction == CoverMotionState.Opening ? "Up" : "Down", cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            await MarkUncertainLockedAsync(runtime, "Movement command outcome is ambiguous because the request was cancelled.");
+            throw;
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(exception, "Timed cover {DeviceId} movement command failed; position is uncertain.", runtime.Settings.DeviceId);
+            sent = false;
+        }
+
+        if (!sent)
+        {
+            await MarkUncertainLockedAsync(runtime, "Movement command was not confirmed by the SmartFriends protocol; the physical outcome is unknown.");
+            return false;
+        }
+
+        var operationCancellation = new CancellationTokenSource();
+        lock (runtime.StateLock)
+        {
+            runtime.OperationCancellation = operationCancellation;
+            runtime.OperationTasks.RemoveAll(x => x.IsCompleted);
+            runtime.OperationTask = RunMovementAsync(runtime, motorKind, generation, operationCancellation);
+            runtime.OperationTasks.Add(runtime.OperationTask);
+        }
+        RaiseStateChanged(runtime);
+        return true;
+    }
+
+    private async Task HandleUnpersistedMovementAsync(
+        Runtime runtime,
+        string motorKind,
+        double? startingPosition,
+        CoverMotionState previousMotion,
+        CoverPositionConfidence previousConfidence,
+        bool previousMovementWasActive)
+    {
+        if (previousMovementWasActive)
+        {
+            var stopped = false;
+            if (_session.Ready)
+            {
+                try { stopped = await SendBoundedAsync(runtime.Settings.DeviceId, motorKind, "Stop", CancellationToken.None); }
+                catch (Exception exception) { _logger.LogWarning(exception, "Best-effort Stop failed after a timed cover state persistence error for device {DeviceId}.", runtime.Settings.DeviceId); }
+            }
+            lock (runtime.StateLock)
+            {
+                runtime.Position = startingPosition;
+                runtime.StartPosition = null;
+                runtime.TargetPosition = null;
+                runtime.Motion = CoverMotionState.Uncertain;
+                runtime.Confidence = CoverPositionConfidence.Uncertain;
+                runtime.CalibrationInProgress = false;
+                runtime.ExpectedCommandEchoes["Stop"] = AddTimestampDuration(
+                    _timeProvider.GetTimestamp(), TimeSpan.FromSeconds(30));
+                runtime.Diagnostic = stopped
+                    ? "A new movement could not be persisted; the previous movement was stopped best-effort and its final position is uncertain."
+                    : "A new movement could not be persisted while another movement was active; it was cancelled locally, and physical motion may continue.";
+                runtime.LastUpdated = _timeProvider.GetUtcNow();
+            }
+            try { await PersistAsync(runtime, CancellationToken.None, allowReplaceCorrupt: false); }
+            catch (Exception exception) { _logger.LogError(exception, "Unable to persist uncertain timed cover {DeviceId} state after a failed movement update.", runtime.Settings.DeviceId); }
+            RaiseStateChanged(runtime);
+            return;
+        }
+
+        lock (runtime.StateLock)
+        {
+            runtime.Generation++;
+            runtime.Position = startingPosition;
+            runtime.StartPosition = null;
+            runtime.TargetPosition = null;
+            runtime.Motion = previousMotion;
+            runtime.Confidence = previousConfidence;
+            runtime.CalibrationInProgress = false;
+            runtime.Diagnostic = "Position persistence failed before the movement command was sent.";
+            runtime.LastUpdated = _timeProvider.GetUtcNow();
+        }
+        RaiseStateChanged(runtime);
+    }
+
+    private async Task RunMovementAsync(Runtime runtime, string motorKind, long generation, CancellationTokenSource operationCancellation)
+    {
+        var cancellationToken = operationCancellation.Token;
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                TimeSpan delay;
+                var complete = false;
+                lock (runtime.StateLock)
+                {
+                    if (runtime.Generation != generation || !IsMoving(runtime.Motion)) return;
+                    var elapsed = Math.Max(0, _timeProvider.GetElapsedTime(runtime.StartTimestamp).TotalSeconds);
+                    complete = elapsed >= runtime.ScheduledDuration.TotalSeconds;
+                    if (!complete)
+                    {
+                        var remaining = runtime.ScheduledDuration - TimeSpan.FromSeconds(elapsed);
+                        delay = TimeSpan.FromMilliseconds(Math.Max(1, Math.Min(runtime.Settings.UpdateIntervalMilliseconds, remaining.TotalMilliseconds)));
+                        runtime.Position = EstimateCurrentPositionLocked(runtime);
+                        runtime.LastUpdated = _timeProvider.GetUtcNow();
+                    }
+                    else
+                    {
+                        delay = TimeSpan.Zero;
+                        runtime.Position = runtime.TargetPosition;
+                    }
+                }
+
+                RaiseStateChanged(runtime);
+                if (complete)
+                {
+                    if (await CompleteMovementAsync(runtime, motorKind, generation, cancellationToken)) return;
+                    continue;
+                }
+
+                await Task.Delay(delay, _timeProvider, cancellationToken);
+                if (!_session.Ready)
+                {
+                    await MarkUncertainForGenerationAsync(runtime, generation,
+                        "SmartFriends disconnected during movement; a Stop command could not be guaranteed.");
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Superseded by a newer command, a SmartFriends disconnection, or shutdown.
+        }
+        catch (Exception exception)
+        {
+            _logger.LogError(exception, "Timed cover {DeviceId} scheduler failed; position is uncertain.", runtime.Settings.DeviceId);
+            await MarkUncertainForGenerationAsync(runtime, generation, "The movement scheduler failed unexpectedly.");
+        }
+        finally
+        {
+            lock (runtime.StateLock)
+            {
+                if (runtime.Generation == generation && ReferenceEquals(runtime.OperationCancellation, operationCancellation))
+                {
+                    runtime.OperationCancellation = null;
+                    runtime.OperationTask = null;
+                }
+            }
+            operationCancellation.Dispose();
+        }
+    }
+
+    private async Task<bool> CompleteMovementAsync(Runtime runtime, string motorKind, long generation, CancellationToken cancellationToken)
+    {
+        await runtime.Gate.WaitAsync(cancellationToken);
+        try
+        {
+            double? target;
+            lock (runtime.StateLock)
+            {
+                if (runtime.Generation != generation || !IsMoving(runtime.Motion)) return true;
+                var elapsed = Math.Max(0, _timeProvider.GetElapsedTime(runtime.StartTimestamp).TotalSeconds);
+                if (elapsed < runtime.ScheduledDuration.TotalSeconds) return false;
+                target = runtime.TargetPosition;
+                runtime.Position = EstimateCurrentPositionLocked(runtime) ?? target;
+                runtime.LastUpdated = _timeProvider.GetUtcNow();
+                runtime.ExpectedCommandEchoes["Stop"] = AddTimestampDuration(_timeProvider.GetTimestamp(), TimeSpan.FromSeconds(30));
+            }
+
+            try
+            {
+                await PersistAsync(runtime, CancellationToken.None, allowReplaceCorrupt: true);
+            }
+            catch (Exception exception)
+            {
+                _logger.LogError(exception, "Unable to persist timed cover {DeviceId} before scheduled Stop; sending Stop for safety.", runtime.Settings.DeviceId);
+            }
+
+            var sent = await SendBoundedAsync(runtime.Settings.DeviceId, motorKind, "Stop", CancellationToken.None);
+            lock (runtime.StateLock)
+            {
+                if (runtime.Generation != generation) return true;
+                var calibrationCompleted = runtime.CalibrationInProgress && sent;
+                runtime.TargetPosition = null;
+                runtime.StartPosition = null;
+                runtime.Position = target;
+                runtime.Motion = sent
+                    ? target == 100 ? CoverMotionState.Open : target == 0 ? CoverMotionState.Closed : CoverMotionState.Stopped
+                    : CoverMotionState.Uncertain;
+                runtime.Confidence = sent ? CoverPositionConfidence.Estimated : CoverPositionConfidence.Uncertain;
+                if (calibrationCompleted) runtime.LastEndstopCalibration = _timeProvider.GetUtcNow();
+                runtime.CalibrationInProgress = false;
+                runtime.Diagnostic = sent
+                    ? null
+                    : "Scheduled Stop command outcome is ambiguous; physical movement may have continued.";
+                runtime.LastUpdated = _timeProvider.GetUtcNow();
+            }
+
+            try
+            {
+                await PersistAsync(runtime, CancellationToken.None, allowReplaceCorrupt: true);
+            }
+            catch (Exception exception)
+            {
+                lock (runtime.StateLock)
+                {
+                    runtime.Motion = CoverMotionState.Uncertain;
+                    runtime.Confidence = CoverPositionConfidence.Uncertain;
+                    runtime.CalibrationInProgress = false;
+                    runtime.Diagnostic = "Position state could not be saved after scheduled Stop.";
+                }
+                _logger.LogError(exception, "Unable to persist completed timed cover movement for device {DeviceId}.", runtime.Settings.DeviceId);
+            }
+
+            RaiseStateChanged(runtime);
+            return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The operation was superseded before its scheduled Stop acquired the command gate.
+            return true;
+        }
+        catch (Exception exception)
+        {
+            _logger.LogError(exception, "Timed cover {DeviceId} scheduled Stop failed; position is uncertain.", runtime.Settings.DeviceId);
+            await MarkUncertainForGenerationAsync(runtime, generation, "Scheduled Stop could not be confirmed.");
+            return true;
+        }
+        finally
+        {
+            runtime.Gate.Release();
+        }
+    }
+
+    private async Task<bool> StopAsync(Runtime runtime, CancellationToken cancellationToken, bool shutdown)
+    {
+        if (!TryGetMotorKind(runtime, out _)) return false;
+        await runtime.Gate.WaitAsync(cancellationToken);
+        try { return await StopLockedAsync(runtime, cancellationToken, shutdown); }
+        finally { runtime.Gate.Release(); }
+    }
+
+    private async Task<bool> StopLockedAsync(Runtime runtime, CancellationToken cancellationToken, bool shutdown)
+    {
+        var wasMoving = false;
+        var currentMotion = CoverMotionState.Unknown;
+        string? motorKind;
+        lock (runtime.StateLock)
+        {
+            wasMoving = IsMoving(runtime.Motion);
+            currentMotion = runtime.Motion;
+            motorKind = runtime.MotorKind;
+        }
+
+        if (!wasMoving)
+        {
+            if (currentMotion is CoverMotionState.Stopped or CoverMotionState.Open or CoverMotionState.Closed)
+                return !shutdown;
+            if (motorKind == null || !_session.Ready) return false;
+
+            lock (runtime.StateLock)
+                runtime.ExpectedCommandEchoes["Stop"] = AddTimestampDuration(_timeProvider.GetTimestamp(), TimeSpan.FromSeconds(30));
+            var stopped = await SendBoundedAsync(runtime.Settings.DeviceId, motorKind, "Stop", cancellationToken);
+            lock (runtime.StateLock)
+            {
+                runtime.Motion = CoverMotionState.Uncertain;
+                runtime.Confidence = CoverPositionConfidence.Uncertain;
+                runtime.CalibrationInProgress = false;
+                runtime.Diagnostic = stopped
+                    ? shutdown
+                        ? "Shutdown sent a best-effort Stop, but the protocol does not confirm physical movement ended. The position remains uncertain."
+                        : "Stop was transmitted, but the protocol does not confirm that physical movement ended. Correct or recalibrate the position after checking the cover."
+                    : "Stop could not be confirmed; physical movement may continue.";
+                runtime.LastUpdated = _timeProvider.GetUtcNow();
+            }
+            try { await PersistAsync(runtime, CancellationToken.None, allowReplaceCorrupt: true); }
+            catch (Exception exception) { _logger.LogError(exception, "Unable to persist timed cover {DeviceId} after Stop.", runtime.Settings.DeviceId); }
+            RaiseStateChanged(runtime);
+            return stopped;
+        }
+
+        var position = GetCurrentPosition(runtime);
+        CancelOperation(runtime);
+        lock (runtime.StateLock)
+        {
+            runtime.Generation++;
+            runtime.Position = position;
+            runtime.StartPosition = null;
+            runtime.TargetPosition = null;
+            runtime.CalibrationInProgress = false;
+            runtime.Motion = CoverMotionState.Uncertain;
+            runtime.Confidence = CoverPositionConfidence.Uncertain;
+            runtime.LastUpdated = _timeProvider.GetUtcNow();
+            runtime.Diagnostic = shutdown
+                ? "Bridge is shutting down; movement was stopped best-effort and the final physical position is uncertain."
+                : "Stop was requested; the SmartFriends protocol does not confirm the physical stop or exact position.";
+            if (motorKind != null)
+                runtime.ExpectedCommandEchoes["Stop"] = AddTimestampDuration(_timeProvider.GetTimestamp(), TimeSpan.FromSeconds(30));
+        }
+
+        try { await PersistAsync(runtime, CancellationToken.None, allowReplaceCorrupt: true); }
+        catch (Exception exception) { _logger.LogError(exception, "Unable to persist timed cover {DeviceId} before Stop.", runtime.Settings.DeviceId); }
+
+        var sent = false;
+        if (motorKind != null && _session.Ready)
+        {
+            try { sent = await SendBoundedAsync(runtime.Settings.DeviceId, motorKind, "Stop", cancellationToken); }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                _logger.LogWarning(exception, "Best-effort Stop failed for timed cover {DeviceId}.", runtime.Settings.DeviceId);
+            }
+        }
+
+        lock (runtime.StateLock)
+        {
+            if (shutdown && !sent) runtime.Diagnostic = "Bridge is shutting down and SmartFriends did not confirm Stop transmission; movement outcome is unknown.";
+            runtime.LastUpdated = _timeProvider.GetUtcNow();
+        }
+        QueuePersistence(runtime);
+        RaiseStateChanged(runtime);
+        return sent;
+    }
+
+    private async Task ProcessDeviceUpdatesAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await foreach (var item in _deviceUpdates.Reader.ReadAllAsync(cancellationToken))
+            {
+                if (item.SessionEpoch != Volatile.Read(ref _sessionEpoch) || !_session.Ready) continue;
+                await HandleExternalDeviceUpdateAsync(item.Value, cancellationToken);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Expected during host shutdown.
+        }
+    }
+
+    private async Task HandleExternalDeviceUpdateAsync(DeviceValue value, CancellationToken cancellationToken)
+    {
+        var runtime = _runtimes.Values.FirstOrDefault(x => x.MotorDeviceId == value.DeviceId);
+        if (runtime == null) return;
+        await runtime.Gate.WaitAsync(cancellationToken);
+        try
+        {
+            var rawValue = value.Value.Value;
+            var command = rawValue == null ? null : Convert.ToString(rawValue, CultureInfo.InvariantCulture)?.Trim();
+            if (rawValue != null && long.TryParse(command, NumberStyles.Integer, CultureInfo.InvariantCulture, out var commandValue))
+            {
+                lock (runtime.StateLock)
+                {
+                    if (runtime.MotorCommandNames.TryGetValue(commandValue, out var mappedCommand)) command = mappedCommand;
+                }
+            }
+            if (command == null || !EqualsAny(command, "up", "down", "stop")) return;
+
+            var nowTimestamp = _timeProvider.GetTimestamp();
+            var now = _timeProvider.GetUtcNow();
+            bool duplicateOrEcho;
+            bool stale;
+            bool repeatedExternalCommand;
+            lock (runtime.StateLock)
+            {
+                stale = (value.ValueTimestamp > 0 && value.ValueTimestamp < runtime.LastValueTimestamp)
+                    || (value.ValueTimestamp == 0 && value.Counter > 0 && value.Counter < runtime.LastCounter);
+                if (value.ValueTimestamp > runtime.LastValueTimestamp) runtime.LastValueTimestamp = value.ValueTimestamp;
+                if (value.Counter > runtime.LastCounter) runtime.LastCounter = value.Counter;
+
+                var expired = runtime.ExpectedCommandEchoes.Where(x => x.Value < nowTimestamp).Select(x => x.Key).ToArray();
+                foreach (var key in expired) runtime.ExpectedCommandEchoes.Remove(key);
+                duplicateOrEcho = runtime.ExpectedCommandEchoes.ContainsKey(command);
+                if (!duplicateOrEcho)
+                {
+                    duplicateOrEcho = command.ToLowerInvariant() switch
+                    {
+                        "up" => runtime.Motion == CoverMotionState.Opening,
+                        "down" => runtime.Motion == CoverMotionState.Closing,
+                        "stop" => !IsMoving(runtime.Motion),
+                        _ => false
+                    };
+                }
+                repeatedExternalCommand = runtime.Motion == CoverMotionState.Uncertain
+                    && string.Equals(runtime.LastExternalCommand, command, StringComparison.OrdinalIgnoreCase);
+            }
+
+            if (stale || duplicateOrEcho || repeatedExternalCommand) return;
+
+            var position = GetCurrentPosition(runtime);
+            CancelOperation(runtime);
+            lock (runtime.StateLock)
+            {
+                runtime.Generation++;
+                runtime.Position = position;
+                runtime.StartPosition = null;
+                runtime.TargetPosition = null;
+                runtime.CalibrationInProgress = false;
+                runtime.Motion = CoverMotionState.Uncertain;
+                runtime.Confidence = CoverPositionConfidence.Uncertain;
+                runtime.LastExternalCommand = command;
+                runtime.LastUpdated = now;
+                runtime.Diagnostic = $"SmartFriends reported an external {command} value. The event does not prove motor movement or reveal its start time.";
+            }
+
+            QueuePersistence(runtime);
+            RaiseStateChanged(runtime);
+            _logger.LogWarning("Timed cover {DeviceId} received external SmartFriends state {Command}; estimate marked uncertain.", runtime.Settings.DeviceId, command);
+        }
+        finally
+        {
+            runtime.Gate.Release();
+        }
+    }
+
+    private void SessionDeviceUpdated(object? sender, DeviceValue value)
+    {
+        if (!_session.Ready) return;
+        var item = new DeviceUpdateWorkItem(value, Volatile.Read(ref _sessionEpoch));
+        if (_deviceUpdates.Writer.TryWrite(item)) return;
+
+        _logger.LogError("Timed cover event queue is full; movement estimates are marked uncertain.");
+        foreach (var runtime in _runtimes.Values)
+        {
+            CancellationTokenSource? operation = null;
+            lock (runtime.StateLock)
+            {
+                if (IsMoving(runtime.Motion)) runtime.Position = EstimateCurrentPositionLocked(runtime);
+                runtime.StartPosition = null;
+                runtime.TargetPosition = null;
+                runtime.CalibrationInProgress = false;
+                runtime.Motion = CoverMotionState.Uncertain;
+                runtime.Confidence = CoverPositionConfidence.Uncertain;
+                operation = DetachOperationLocked(runtime);
+                if (operation == null) runtime.Generation++;
+                runtime.Diagnostic = "SmartFriends events could not be processed in order; position is uncertain.";
+                runtime.LastUpdated = _timeProvider.GetUtcNow();
+            }
+            CancelSafely(operation);
+            QueuePersistence(runtime);
+            RaiseStateChanged(runtime);
+        }
+    }
+
+    private void SessionReadinessChanged(object? sender, bool ready)
+    {
+        if (ready)
+        {
+            ReconcileMotorCommands(_session.GetDeviceMastersSnapshot(), force: true);
+            return;
+        }
+
+        Interlocked.Increment(ref _sessionEpoch);
+        foreach (var runtime in _runtimes.Values)
+        {
+            var changed = false;
+            CancellationTokenSource? operation = null;
+            lock (runtime.StateLock)
+            {
+                if (IsMoving(runtime.Motion))
+                {
+                    runtime.Position = EstimateCurrentPositionLocked(runtime);
+                    runtime.StartPosition = null;
+                    runtime.TargetPosition = null;
+                    runtime.CalibrationInProgress = false;
+                    runtime.Motion = CoverMotionState.Uncertain;
+                    runtime.Confidence = CoverPositionConfidence.Uncertain;
+                    operation = DetachOperationLocked(runtime);
+                    if (operation == null) runtime.Generation++;
+                    runtime.Diagnostic = "SmartFriends disconnected during movement; the bridge cannot guarantee that Stop reached the motor.";
+                    runtime.LastUpdated = _timeProvider.GetUtcNow();
+                    changed = true;
+                }
+            }
+
+            if (!changed) continue;
+            CancelSafely(operation);
+            QueuePersistence(runtime);
+            RaiseStateChanged(runtime);
+        }
+    }
+
+    private void SessionStateChanged(object? sender, SmartFriends.Api.SessionStateChangedEventArgs state)
+    {
+        if (state.TopologyChanged) ReconcileMotorCommands(_session.GetDeviceMastersSnapshot(), force: true);
+    }
+
+    private async Task ProcessPersistenceQueueAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                await _persistenceSignal.WaitAsync(cancellationToken);
+                (int DeviceId, string Fingerprint)[] pending;
+                lock (_pendingPersistenceLock)
+                {
+                    pending = _pendingPersistence.Select(x => (x.Key, x.Value)).ToArray();
+                    _pendingPersistence.Clear();
+                }
+
+                foreach (var item in pending)
+                {
+                    if (!_runtimes.TryGetValue(item.DeviceId, out var runtime)) continue;
+                    await _persistenceWriteGate.WaitAsync(cancellationToken);
+                    try
+                    {
+                        PersistedCoverState state;
+                        lock (runtime.StateLock)
+                        {
+                            state = new PersistedCoverState(runtime.Position, runtime.Motion, runtime.Confidence,
+                                runtime.TargetPosition, runtime.LastPositionCorrection, runtime.LastEndstopCalibration, runtime.LastUpdated);
+                        }
+                        await _stateStore.SaveAsync(item.DeviceId, state, item.Fingerprint, cancellationToken);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { break; }
+                    catch (Exception exception)
+                    {
+                        _logger.LogError(exception, "Unable to persist uncertain position for timed cover {DeviceId}.", item.DeviceId);
+                    }
+                    finally
+                    {
+                        _persistenceWriteGate.Release();
+                    }
+                }
+
+                if (Volatile.Read(ref _stoppingRequested) != 0)
+                {
+                    lock (_pendingPersistenceLock)
+                    {
+                        if (_pendingPersistence.Count == 0) return;
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Expected only if shutdown exceeds its bounded drain period.
+        }
+    }
+
+    private void QueuePersistence(Runtime runtime)
+    {
+        lock (_pendingPersistenceLock)
+        {
+            _pendingPersistence[runtime.Settings.DeviceId] = runtime.Settings.ConfigurationFingerprint;
+            if (_persistenceSignal.CurrentCount == 0)
+            {
+                try { _persistenceSignal.Release(); }
+                catch (SemaphoreFullException) { }
+            }
+        }
+    }
+
+    private void RestoreState(CoverStateLoadResult stored)
+    {
+        foreach (var runtime in _runtimes.Values)
+        {
+            if (stored.InvalidDeviceIds.Contains(runtime.Settings.DeviceId))
+            {
+                runtime.Diagnostic = "Persisted position data is invalid; correct the position or recalibrate at an endstop.";
+                continue;
+            }
+
+            if (!stored.Devices.TryGetValue(runtime.Settings.DeviceId, out var state)) continue;
+            var configurationChanged = !stored.ConfigurationFingerprints.TryGetValue(runtime.Settings.DeviceId, out var fingerprint)
+                || !string.Equals(fingerprint, runtime.Settings.ConfigurationFingerprint, StringComparison.Ordinal);
+            lock (runtime.StateLock)
+            {
+                runtime.LastEndstopCalibration = state.LastEndstopCalibration;
+                runtime.Position = state.Position;
+                runtime.LastPositionCorrection = state.LastPositionCorrection;
+                runtime.LastUpdated = state.LastUpdated;
+                runtime.TargetPosition = null;
+
+                if (configurationChanged || IsMoving(state.Motion) || state.Motion == CoverMotionState.Uncertain
+                    || state.Confidence == CoverPositionConfidence.Uncertain)
+                {
+                    runtime.CalibrationInProgress = false;
+                    runtime.Motion = CoverMotionState.Uncertain;
+                    runtime.Confidence = CoverPositionConfidence.Uncertain;
+                    if (configurationChanged) runtime.LastEndstopCalibration = null;
+                    runtime.Diagnostic = configurationChanged
+                        ? "Timed cover mode or travel calibration changed; correct the position or recalibrate at an endstop."
+                        : "The bridge stopped during movement; the prior position is only a starting estimate.";
+                }
+                else if (state.Position == null || state.Confidence == CoverPositionConfidence.Unknown)
+                {
+                    runtime.Motion = CoverMotionState.Unknown;
+                    runtime.Confidence = CoverPositionConfidence.Unknown;
+                }
+                else
+                {
+                    runtime.Motion = state.Position == 0 ? CoverMotionState.Closed
+                        : state.Position == 100 ? CoverMotionState.Open : CoverMotionState.Stopped;
+                    runtime.Confidence = state.Confidence;
+                }
+            }
+        }
+    }
+
+    private void ReconcileMotorCommands(IReadOnlyList<DeviceMaster> deviceMasters, bool force = false)
+    {
+        foreach (var runtime in _runtimes.Values)
+        {
+            var master = deviceMasters.FirstOrDefault(x => x.Id == runtime.Settings.DeviceId);
+            KeyValuePair<string, DeviceTypeProxy>? motor = null;
+            if (master != null)
+            {
+                foreach (var item in master.Devices)
+                {
+                    if (!HasRequiredCommands(item.Value.Commands)) continue;
+                    motor = item;
+                    break;
+                }
+            }
+
+            CancellationTokenSource? operation = null;
+            var changed = false;
+            lock (runtime.StateLock)
+            {
+                if (motor?.Value == null)
+                {
+                    if (force || runtime.MotorKind != null)
+                    {
+                        runtime.MotorKind = null;
+                        runtime.MotorDeviceId = 0;
+                        runtime.MotorCommandNames = new Dictionary<long, string>();
+                        runtime.Diagnostic = master == null
+                            ? $"Timed cover device {runtime.Settings.DeviceId} is not present in the authoritative SmartFriends device list."
+                            : $"Device {runtime.Settings.DeviceId} must expose Up, Down, and Stop commands for timed tracking.";
+                        _logger.LogError("{CoverConfigurationError}", runtime.Diagnostic);
+                        if (IsMoving(runtime.Motion))
+                        {
+                            runtime.Position = EstimateCurrentPositionLocked(runtime);
+                            runtime.StartPosition = null;
+                            runtime.TargetPosition = null;
+                            runtime.CalibrationInProgress = false;
+                            runtime.Motion = CoverMotionState.Uncertain;
+                            runtime.Confidence = CoverPositionConfidence.Uncertain;
+                            runtime.LastUpdated = _timeProvider.GetUtcNow();
+                            operation = DetachOperationLocked(runtime);
+                            runtime.Diagnostic = "SmartFriends no longer exposes the required motor commands; movement is uncertain.";
+                            changed = true;
+                        }
+                    }
+                }
+                else
+                {
+                    var newMotorKind = motor.Value.Key;
+                    var newMotorDeviceId = motor.Value.Value.Id;
+                    var motorChanged = runtime.MotorKind != newMotorKind || runtime.MotorDeviceId != newMotorDeviceId;
+                    if (motorChanged && IsMoving(runtime.Motion))
+                    {
+                        runtime.Position = EstimateCurrentPositionLocked(runtime);
+                        runtime.StartPosition = null;
+                        runtime.TargetPosition = null;
+                        runtime.CalibrationInProgress = false;
+                        runtime.Motion = CoverMotionState.Uncertain;
+                        runtime.Confidence = CoverPositionConfidence.Uncertain;
+                        runtime.LastUpdated = _timeProvider.GetUtcNow();
+                        runtime.Diagnostic = "SmartFriends motor capabilities changed during movement; the physical outcome is uncertain.";
+                        operation = DetachOperationLocked(runtime);
+                        changed = true;
+                    }
+                    runtime.MotorKind = newMotorKind;
+                    runtime.MotorDeviceId = newMotorDeviceId;
+                    runtime.MotorCommandNames = motor.Value.Value.Commands!
+                        .GroupBy(x => x.Value)
+                        .ToDictionary(x => x.Key, x => x.First().Key);
+                    if (runtime.Diagnostic?.StartsWith("Device ", StringComparison.Ordinal) == true
+                        || runtime.Diagnostic?.StartsWith("Timed cover device ", StringComparison.Ordinal) == true
+                        || runtime.Diagnostic == "SmartFriends device capabilities have not been checked yet.")
+                        runtime.Diagnostic = null;
+                }
+            }
+            CancelSafely(operation);
+            if (changed)
+            {
+                QueuePersistence(runtime);
+                RaiseStateChanged(runtime);
+            }
+        }
+    }
+
+    private static bool HasRequiredCommands(Dictionary<string, long>? commands) =>
+        commands?.ContainsKey("Up") == true && commands.ContainsKey("Down") && commands.ContainsKey("Stop");
+
+    private bool TryGetMotorKind(Runtime runtime, out string motorKind)
+    {
+        lock (runtime.StateLock)
+        {
+            motorKind = runtime.MotorKind ?? string.Empty;
+            return motorKind.Length != 0;
+        }
+    }
+
+    private async Task<bool> SendBoundedAsync(int deviceId, string motorKind, string command, CancellationToken cancellationToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            return await _session.SendMovementCommandAsync(deviceId, motorKind, command, timeout.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning("Timed out transmitting {Command} to timed cover {DeviceId}.", command, deviceId);
+            return false;
+        }
+    }
+
+    private async Task MarkUncertainLockedAsync(Runtime runtime, string diagnostic)
+    {
+        lock (runtime.StateLock)
+        {
+            runtime.Position = EstimateCurrentPositionLocked(runtime) ?? runtime.Position;
+            runtime.StartPosition = null;
+            runtime.TargetPosition = null;
+            runtime.CalibrationInProgress = false;
+            runtime.Motion = CoverMotionState.Uncertain;
+            runtime.Confidence = CoverPositionConfidence.Uncertain;
+            runtime.Generation++;
+            runtime.Diagnostic = diagnostic;
+            runtime.LastUpdated = _timeProvider.GetUtcNow();
+        }
+        try { await PersistAsync(runtime, CancellationToken.None, allowReplaceCorrupt: true); }
+        catch (Exception exception) { _logger.LogError(exception, "Unable to persist uncertain timed cover {DeviceId} state.", runtime.Settings.DeviceId); }
+        RaiseStateChanged(runtime);
+    }
+
+    private async Task MarkUncertainForGenerationAsync(Runtime runtime, long generation, string diagnostic)
+    {
+        await runtime.Gate.WaitAsync();
+        try
+        {
+            lock (runtime.StateLock)
+            {
+                if (runtime.Generation != generation) return;
+                runtime.Position = EstimateCurrentPositionLocked(runtime) ?? runtime.Position;
+                runtime.StartPosition = null;
+                runtime.TargetPosition = null;
+                runtime.CalibrationInProgress = false;
+                runtime.Motion = CoverMotionState.Uncertain;
+                runtime.Confidence = CoverPositionConfidence.Uncertain;
+                runtime.OperationCancellation = null;
+                runtime.OperationTask = null;
+                runtime.Generation++;
+                runtime.Diagnostic = diagnostic;
+                runtime.LastUpdated = _timeProvider.GetUtcNow();
+            }
+            QueuePersistence(runtime);
+            RaiseStateChanged(runtime);
+        }
+        finally { runtime.Gate.Release(); }
+    }
+
+    private async Task PersistAsync(Runtime runtime, CancellationToken cancellationToken, bool allowReplaceCorrupt)
+    {
+        await _persistenceWriteGate.WaitAsync(cancellationToken);
+        try
+        {
+            PersistedCoverState state;
+            lock (runtime.StateLock)
+            {
+                state = new PersistedCoverState(runtime.Position, runtime.Motion, runtime.Confidence,
+                    runtime.TargetPosition, runtime.LastPositionCorrection, runtime.LastEndstopCalibration, runtime.LastUpdated);
+            }
+            await _stateStore.SaveAsync(runtime.Settings.DeviceId, state, runtime.Settings.ConfigurationFingerprint,
+                cancellationToken, allowReplaceCorrupt);
+        }
+        finally { _persistenceWriteGate.Release(); }
+    }
+
+    private TimedCoverSnapshot CreateSnapshot(Runtime runtime)
+    {
+        lock (runtime.StateLock)
+        {
+            var position = IsMoving(runtime.Motion) ? EstimateCurrentPositionLocked(runtime) : runtime.Position;
+            return new TimedCoverSnapshot(runtime.Settings.DeviceId, position, runtime.Motion, runtime.Confidence,
+                runtime.TargetPosition, TravelTimesConfigured: true, runtime.LastPositionCorrection,
+                runtime.LastEndstopCalibration, runtime.Diagnostic, runtime.LastUpdated);
+        }
+    }
+
+    private double? GetCurrentPosition(Runtime runtime)
+    {
+        lock (runtime.StateLock) return EstimateCurrentPositionLocked(runtime);
+    }
+
+    private double? EstimateCurrentPositionLocked(Runtime runtime) =>
+        TimedCoverEstimator.EstimatePosition(runtime.StartPosition, runtime.Motion, runtime.StartTimestamp,
+            _timeProvider.GetTimestamp(), runtime.Motion == CoverMotionState.Opening
+                ? runtime.Settings.OpenDurationSeconds
+                : runtime.Settings.CloseDurationSeconds, _timeProvider) ?? runtime.Position;
+
+    private static bool IsMoving(CoverMotionState state) => state is CoverMotionState.Opening or CoverMotionState.Closing;
+    private static bool IsValidPosition(double position) => double.IsFinite(position) && position is >= 0 and <= 100;
+    private static bool EqualsAny(string value, params string[] choices) => choices.Any(x => string.Equals(value, x, StringComparison.OrdinalIgnoreCase));
+
+    private static bool TryParsePosition(string input, out double position)
+    {
+        return double.TryParse(input, NumberStyles.Float, CultureInfo.InvariantCulture, out position) && IsValidPosition(position);
+    }
+
+    private long AddTimestampDuration(long timestamp, TimeSpan duration) =>
+        timestamp + (long)(duration.TotalSeconds * _timeProvider.TimestampFrequency);
+
+    private void RestartMovementTaskLocked(Runtime runtime, string motorKind)
+    {
+        var oldOperation = DetachOperation(runtime);
+        CancelSafely(oldOperation);
+        CancellationTokenSource operationCancellation;
+        long generation;
+        lock (runtime.StateLock)
+        {
+            generation = runtime.Generation;
+            operationCancellation = new CancellationTokenSource();
+            runtime.OperationCancellation = operationCancellation;
+            runtime.OperationTasks.RemoveAll(x => x.IsCompleted);
+            runtime.OperationTask = RunMovementAsync(runtime, motorKind, generation, operationCancellation);
+            runtime.OperationTasks.Add(runtime.OperationTask);
+        }
+    }
+
+    private CancellationTokenSource? DetachOperation(Runtime runtime)
+    {
+        CancellationTokenSource? operation;
+        lock (runtime.StateLock) operation = DetachOperationLocked(runtime);
+        return operation;
+    }
+
+    private static CancellationTokenSource? DetachOperationLocked(Runtime runtime)
+    {
+        var operation = runtime.OperationCancellation;
+        runtime.OperationCancellation = null;
+        runtime.OperationTask = null;
+        if (operation != null) runtime.Generation++;
+        return operation;
+    }
+
+    private void CancelOperation(Runtime runtime)
+    {
+        var operation = DetachOperation(runtime);
+        CancelSafely(operation);
+    }
+
+    private static void CancelSafely(CancellationTokenSource? operation)
+    {
+        try { operation?.Cancel(); }
+        catch (ObjectDisposedException) { }
+    }
+
+    private void SignalPersistenceWorker()
+    {
+        try { _persistenceSignal.Release(); }
+        catch (SemaphoreFullException) { }
+        catch (ObjectDisposedException) { }
+    }
+
+    private void RaiseStateChanged(Runtime runtime)
+    {
+        var handlers = StateChanged;
+        if (handlers == null) return;
+        var snapshot = CreateSnapshot(runtime);
+        foreach (EventHandler<TimedCoverSnapshot> handler in handlers.GetInvocationList())
+        {
+            try { handler(this, snapshot); }
+            catch (Exception exception) { _logger.LogError(exception, "Timed cover state handler failed for device {DeviceId}.", snapshot.DeviceId); }
+        }
+    }
+
+    public async Task StopAsync(CancellationToken cancellationToken)
+    {
+        if (Interlocked.Exchange(ref _stoppingRequested, 1) != 0) return;
+        if (Volatile.Read(ref _started) == 0) return;
+        _session.DeviceUpdated -= SessionDeviceUpdated;
+        _session.ReadinessChanged -= SessionReadinessChanged;
+        _session.StateChanged -= SessionStateChanged;
+
+        foreach (var runtime in _runtimes.Values)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            try { await StopAsync(runtime, timeout.Token, shutdown: true); }
+            catch (Exception exception)
+            {
+                _logger.LogError(exception, "Best-effort shutdown handling failed for timed cover {DeviceId}.", runtime.Settings.DeviceId);
+                lock (runtime.StateLock)
+                {
+                    if (IsMoving(runtime.Motion))
+                    {
+                        runtime.Position = EstimateCurrentPositionLocked(runtime);
+                        runtime.StartPosition = null;
+                        runtime.Motion = CoverMotionState.Uncertain;
+                        runtime.Confidence = CoverPositionConfidence.Uncertain;
+                        runtime.TargetPosition = null;
+                        runtime.CalibrationInProgress = false;
+                        runtime.Diagnostic = "The bridge stopped while movement was active; final physical position is unknown.";
+                    }
+                }
+                QueuePersistence(runtime);
+            }
+        }
+
+        var movementTasks = _runtimes.Values
+            .SelectMany(runtime =>
+            {
+                lock (runtime.StateLock) return runtime.OperationTasks.ToArray();
+            })
+            .Distinct()
+            .ToArray();
+        if (movementTasks.Length > 0)
+        {
+            using var movementDrain = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            movementDrain.CancelAfter(TimeSpan.FromSeconds(5));
+            try { await Task.WhenAll(movementTasks).WaitAsync(movementDrain.Token); }
+            catch (OperationCanceledException) when (movementDrain.IsCancellationRequested)
+            {
+                _logger.LogWarning("Timed cover movement tasks exceeded the shutdown drain timeout.");
+            }
+        }
+
+        _deviceUpdates.Writer.TryComplete();
+        SignalPersistenceWorker();
+        var tasks = new[] { _deviceUpdateTask, _persistenceTask }.Where(x => x != null).Cast<Task>().ToArray();
+        if (tasks.Length != 0)
+        {
+            using var drainTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            drainTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+            try { await Task.WhenAll(tasks).WaitAsync(drainTimeout.Token); }
+            catch (OperationCanceledException) when (drainTimeout.IsCancellationRequested)
+            {
+                CancelSafely(_stopping);
+                _logger.LogWarning("Timed cover event and persistence workers exceeded the shutdown drain timeout.");
+            }
+        }
+
+        _stopping?.Dispose();
+        _stopping = null;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await StopAsync(CancellationToken.None);
+        foreach (var runtime in _runtimes.Values) runtime.Gate.Dispose();
+        _persistenceSignal.Dispose();
+        _persistenceWriteGate.Dispose();
+        _stopping?.Dispose();
+    }
+}

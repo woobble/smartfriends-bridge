@@ -9,6 +9,8 @@ using Newtonsoft.Json.Serialization;
 using SmartFriends.Api.Helpers;
 using SmartFriends.Api.JsonConvertes;
 using SmartFriends.Api.Models;
+using SmartFriends.Covers.Contracts;
+using SmartFriends.Covers.Models;
 using SmartFriends.Mqtt.Models;
 using System.Globalization;
 using System.Buffers;
@@ -34,6 +36,7 @@ public sealed class MqttClient : IAsyncDisposable
     private readonly ILogger<MqttClient> _logger;
     private readonly MqttConfiguration _mqttConfig;
     private readonly TypeTemplateEngine _typeTemplateEngine;
+    private readonly ITimedCoverService? _coverService;
     private readonly MqttClientFactory _mqttFactory = new();
     private readonly DeviceMap[] _deviceMap;
     private readonly string? _stateTopicManifestPath;
@@ -58,11 +61,16 @@ public sealed class MqttClient : IAsyncDisposable
     public event EventHandler? HomeAssistantBirthReceived;
     internal event EventHandler<Exception>? ConnectionAttemptFailed;
 
-    public MqttClient(IOptions<MqttConfiguration> mqttConfig, ILogger<MqttClient> logger, TypeTemplateEngine templateEngine)
+    public MqttClient(
+        IOptions<MqttConfiguration> mqttConfig,
+        ILogger<MqttClient> logger,
+        TypeTemplateEngine templateEngine,
+        ITimedCoverService? coverService = null)
     {
         _logger = logger;
         _mqttConfig = mqttConfig.Value;
         _typeTemplateEngine = templateEngine;
+        _coverService = coverService;
         _baseTopic = _mqttConfig.BaseTopic.TrimEnd('/');
 
         if (!_mqttConfig.Enabled)
@@ -320,7 +328,8 @@ public sealed class MqttClient : IAsyncDisposable
         IEnumerable<DeviceMaster> deviceMasters,
         long revision,
         bool includeDiscovery,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IReadOnlyList<TimedCoverSnapshot>? coverStates = null)
     {
         ArgumentNullException.ThrowIfNull(deviceMasters);
         await _publishSemaphore.WaitAsync(cancellationToken);
@@ -330,6 +339,8 @@ public sealed class MqttClient : IAsyncDisposable
 
             var previousStateTopics = _knownStateTopics.ToHashSet(StringComparer.Ordinal);
             var masters = deviceMasters.GroupBy(x => x.Id).ToDictionary(x => x.Key, x => x.First());
+            var coverStatesById = (coverStates ?? _coverService?.GetStates() ?? [])
+                .ToDictionary(x => x.DeviceId);
             _logger.LogDebug("Synchronizing MQTT state revision {Revision} for {MasterCount} device masters.", revision, masters.Count);
             var currentStateTopics = new HashSet<string>(StringComparer.Ordinal);
             var mappedIds = new HashSet<int>();
@@ -342,7 +353,25 @@ public sealed class MqttClient : IAsyncDisposable
 
                 mappedIds.Add(map.Id);
                 var deviceId = $"{IdPrefix}{device.Id}";
-                var registration = CreateRegistration(device, map, deviceId);
+                var managedCover = _coverService?.IsManaged(device.Id) == true || IsTimedTrackingMap(map);
+                var timedCover = _coverService?.IsTimedCover(device.Id) == true;
+                if (managedCover && !timedCover)
+                {
+                    if (includeDiscovery)
+                    {
+                        if (!await PublishAsync(GetDiscoveryTopic(map, deviceId), [], "application/json", retain: true, revision, cancellationToken)) return false;
+                        _publishedDiscoveryPayloads.Remove(GetDiscoveryTopic(map, deviceId));
+                        if (!await PublishTimedCoverStateCoreAsync(UnknownCoverState(device.Id,
+                            _coverService?.GetConfigurationError(device.Id) ?? "Timed cover is not available."), cancellationToken)) return false;
+                    }
+                    currentStateTopics.Add(TimedPositionTopic(deviceId));
+                    currentStateTopics.Add(TimedStateTopic(deviceId));
+                    currentStateTopics.Add(TimedAttributesTopic(deviceId));
+                    continue;
+                }
+
+                coverStatesById.TryGetValue(device.Id, out var coverState);
+                var registration = CreateRegistration(device, map, deviceId, timedCover);
                 var discoveryTopic = GetDiscoveryTopic(map, deviceId);
                 var discoveryPayload = registration.ToString(Formatting.None);
                 if (includeDiscovery && (!_publishedDiscoveryPayloads.TryGetValue(discoveryTopic, out var priorPayload)
@@ -354,12 +383,22 @@ public sealed class MqttClient : IAsyncDisposable
 
                 var attributesTopic = registration.Value<string>("json_attributes_topic")
                     ?? $"{_baseTopic}/{deviceId}";
-                if (!await PublishAsync(attributesTopic, MakePayload(device), "application/json", retain: true, revision, cancellationToken)) return false;
+                if (timedCover)
+                {
+                    var rootAttributesTopic = $"{_baseTopic}/{deviceId}";
+                    currentStateTopics.Add(rootAttributesTopic);
+                    if (!await PublishAsync(rootAttributesTopic, MakePayload(device), "application/json", retain: true, revision, cancellationToken)) return false;
+                    currentStateTopics.Add(TimedAttributesTopic(deviceId));
+                    currentStateTopics.Add(TimedPositionTopic(deviceId));
+                    currentStateTopics.Add(TimedStateTopic(deviceId));
+                    if (!await PublishTimedCoverStateCoreAsync(coverState ?? UnknownCoverState(device.Id, "Position is not known yet."), cancellationToken)) return false;
+                }
+                else if (!await PublishAsync(attributesTopic, MakePayload(device), "application/json", retain: true, revision, cancellationToken)) return false;
 
                 var stateTopic = registration.Value<string>("state_topic")
                     ?? $"{_baseTopic}/{deviceId}/state";
                 currentStateTopics.Add(stateTopic);
-                if (!await PublishStateAsync(stateTopic, device.State, revision, cancellationToken)) return false;
+                if (!timedCover && !await PublishStateAsync(stateTopic, device.State, revision, cancellationToken)) return false;
 
                 foreach (var subdevice in device.Devices.OrderBy(x => x.Key, StringComparer.Ordinal))
                 {
@@ -394,6 +433,29 @@ public sealed class MqttClient : IAsyncDisposable
             _knownStateTopics.UnionWith(currentStateTopics);
             if (!previousStateTopics.SetEquals(_knownStateTopics)) SaveStateTopicManifest();
             return IsCurrentRevision(revision);
+        }
+        finally
+        {
+            _publishSemaphore.Release();
+        }
+    }
+
+    public async Task PublishTimedCoverStatesAsync(
+        IReadOnlyList<TimedCoverSnapshot> coverStates,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(coverStates);
+        if (!IsConnected) return;
+
+        await _publishSemaphore.WaitAsync(cancellationToken);
+        try
+        {
+            if (!IsConnected) return;
+            foreach (var state in coverStates)
+            {
+                if (_coverService?.IsTimedCover(state.DeviceId) != true) continue;
+                await PublishTimedCoverStateCoreAsync(state, cancellationToken);
+            }
         }
         finally
         {
@@ -439,7 +501,7 @@ public sealed class MqttClient : IAsyncDisposable
         }
     }
 
-    private JObject CreateRegistration(DeviceMaster device, DeviceMap map, string deviceId)
+    private JObject CreateRegistration(DeviceMaster device, DeviceMap map, string deviceId, bool timedCover)
     {
         var name = $"{device.Room} {device.Name}".Trim();
         var payload = JObject.FromObject(new DeviceRegistration
@@ -460,8 +522,117 @@ public sealed class MqttClient : IAsyncDisposable
             UniqueId = $"{deviceId}_{map.Type}_{_mqttConfig.BaseTopic}"
         }, Serializer);
 
-        _typeTemplateEngine.Merge(payload, map, deviceId);
+        if (timedCover)
+        {
+            payload["command_topic"] = $"{_baseTopic}/{deviceId}/rollingShutter/set";
+            payload["state_topic"] = TimedStateTopic(deviceId);
+            payload["position_topic"] = TimedPositionTopic(deviceId);
+            payload["set_position_topic"] = $"{_baseTopic}/{deviceId}/position/set";
+            payload["json_attributes_topic"] = TimedAttributesTopic(deviceId);
+            payload["position_open"] = 100;
+            payload["position_closed"] = 0;
+            payload["payload_open"] = "Up";
+            payload["payload_close"] = "Down";
+            payload["payload_stop"] = "Stop";
+            payload["state_open"] = "open";
+            payload["state_opening"] = "opening";
+            payload["state_closed"] = "closed";
+            payload["state_closing"] = "closing";
+            payload["state_stopped"] = "stopped";
+            payload["optimistic"] = false;
+            payload["qos"] = 1;
+            payload["retain"] = false;
+            _typeTemplateEngine.MergeTimedCoverOverrides(payload, map, deviceId);
+        }
+        else
+        {
+            _typeTemplateEngine.Merge(payload, map, deviceId);
+        }
         return payload;
+    }
+
+    private async Task<bool> PublishTimedCoverStateCoreAsync(TimedCoverSnapshot state, CancellationToken cancellationToken)
+    {
+        if (!IsConnected) return false;
+        var deviceId = $"{IdPrefix}{state.DeviceId}";
+        byte[] positionPayload = state.Position == null
+            ? []
+            : Encoding.UTF8.GetBytes(Math.Round(state.Position.Value, 1, MidpointRounding.AwayFromZero)
+                .ToString("0.0", CultureInfo.InvariantCulture));
+        var statePayload = state.Motion switch
+        {
+            CoverMotionState.Opening => "opening",
+            CoverMotionState.Closing => "closing",
+            CoverMotionState.Open => "open",
+            CoverMotionState.Closed => "closed",
+            CoverMotionState.Stopped => "stopped",
+            _ => "None"
+        };
+        var attributes = new JObject
+        {
+            ["position_tracking_mode"] = "timed",
+            ["position_confidence"] = ToSnakeCase(state.Confidence.ToString()),
+            ["calibration_status"] = state.Diagnostic?.StartsWith("Endstop calibration", StringComparison.OrdinalIgnoreCase) == true
+                ? "in_progress"
+                : state.LastEndstopCalibration != null
+                    ? "endstop_calibrated"
+                    : state.TravelTimesConfigured ? "travel_times_configured" : "invalid_configuration",
+            ["motion_uncertain"] = state.Motion == CoverMotionState.Uncertain || state.Confidence == CoverPositionConfidence.Uncertain,
+            ["target_position"] = state.TargetPosition,
+            ["last_position_correction"] = state.LastPositionCorrection,
+            ["last_endstop_calibration"] = state.LastEndstopCalibration,
+            ["diagnostic"] = state.Diagnostic,
+            ["last_updated"] = state.LastUpdated
+        };
+
+        var client = GetConnectedClient();
+        foreach (var message in new[]
+        {
+            new MqttApplicationMessage
+            {
+                Topic = TimedPositionTopic(deviceId), Retain = true,
+                QualityOfServiceLevel = MqttQualityOfServiceLevel.AtLeastOnce, PayloadSegment = positionPayload
+            },
+            new MqttApplicationMessage
+            {
+                Topic = TimedStateTopic(deviceId), Retain = true,
+                QualityOfServiceLevel = MqttQualityOfServiceLevel.AtLeastOnce,
+                PayloadSegment = Encoding.UTF8.GetBytes(statePayload)
+            },
+            new MqttApplicationMessage
+            {
+                Topic = TimedAttributesTopic(deviceId), Retain = true,
+                QualityOfServiceLevel = MqttQualityOfServiceLevel.AtLeastOnce,
+                ContentType = "application/json", PayloadSegment = Encoding.UTF8.GetBytes(attributes.ToString(Formatting.None))
+            }
+        })
+        {
+            await client.PublishAsync(message, cancellationToken);
+        }
+        return true;
+    }
+
+    private TimedCoverSnapshot UnknownCoverState(int deviceId, string diagnostic) =>
+        new(deviceId, null, CoverMotionState.Unknown, CoverPositionConfidence.Unknown, null,
+            TravelTimesConfigured: false, null, null, diagnostic, DateTimeOffset.UtcNow);
+
+    private static bool IsTimedTrackingMap(DeviceMap map) =>
+        map.PositionTracking is JObject tracking
+        && string.Equals(tracking.Value<string>("Mode"), "Timed", StringComparison.OrdinalIgnoreCase);
+
+    private string TimedPositionTopic(string deviceId) => $"{_baseTopic}/{deviceId}/timed/position";
+    private string TimedStateTopic(string deviceId) => $"{_baseTopic}/{deviceId}/timed/state";
+    private string TimedAttributesTopic(string deviceId) => $"{_baseTopic}/{deviceId}/timed/attributes";
+
+    private static string ToSnakeCase(string value)
+    {
+        var result = new StringBuilder(value.Length + 4);
+        foreach (var character in value)
+        {
+            if (char.IsUpper(character) && result.Length > 0) result.Append('_');
+            result.Append(char.ToLowerInvariant(character));
+        }
+        return result.ToString();
     }
 
     private string GetDiscoveryTopic(DeviceMap map, string deviceId) =>

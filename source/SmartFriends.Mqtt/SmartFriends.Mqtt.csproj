@@ -12,5 +12,6 @@
 	</ItemGroup>
 	<ItemGroup>
 		<ProjectReference Include="..\SmartFriends.Api\SmartFriends.Api.csproj" />
+		<ProjectReference Include="..\SmartFriends.Covers\SmartFriends.Covers.csproj" />
 	</ItemGroup>
 </Project>

@@ -7,10 +7,14 @@ namespace SmartFriends.Integration.Tests;
 
 internal sealed class FakeSessionClient : IClient
 {
+    private readonly bool _useRollingShutter;
     private long _currentValue = 1;
+
+    public FakeSessionClient(bool useRollingShutter = false) => _useRollingShutter = useRollingShutter;
 
     public bool Connected { get; private set; }
     public string? GatewayDevice => "Integration Gateway";
+    public System.Collections.Concurrent.ConcurrentQueue<CommandBase> SentCommands { get; } = new();
     public event EventHandler<DeviceValue>? DeviceUpdated;
     public event EventHandler<Message>? MessageReceived;
     public event EventHandler<bool>? ConnectionStateChanged;
@@ -34,6 +38,7 @@ internal sealed class FakeSessionClient : IClient
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!Connected) throw new IOException("Fake SmartFriends session is disconnected.");
+        SentCommands.Enqueue(command);
         return Task.CompletedTask;
     }
 
@@ -49,7 +54,9 @@ internal sealed class FakeSessionClient : IClient
     public async Task SendAndReceiveCommand<T>(CommandBase command, Func<T?, Task> action, int timeout = 2500, CancellationToken cancellationToken = default)
     {
         await SendCommand(command, cancellationToken);
-        var response = CreateFullRefresh(Interlocked.Read(ref _currentValue));
+        var response = _useRollingShutter
+            ? CreateCoverFullRefresh(Interlocked.Read(ref _currentValue))
+            : CreateFullRefresh(Interlocked.Read(ref _currentValue));
         if (!command.IsReponse(response)) throw new TimeoutException($"No response for {command.Command}.");
         var value = typeof(T) == typeof(Message) ? (T)(object)response : response.Response.ToObject<T>();
         await action(value);
@@ -115,6 +122,46 @@ internal sealed class FakeSessionClient : IClient
             ["value"] = value
         });
 
+        return new Message { Response = response };
+    }
+
+    private static Message CreateCoverFullRefresh(long value)
+    {
+        var response = JObject.Parse("""
+            {
+              "currentTimestamp": 10,
+              "newCompatibilityConfiguration": {
+                "compatibleRadioStandards": [{
+                  "compatibleDevices": [{
+                    "deviceDesignation": "demo-cover",
+                    "deviceType": {
+                      "kind": "rollingShutter",
+                      "switchingValues": [
+                        { "name": "Up", "value": 1 },
+                        { "name": "Down", "value": 2 },
+                        { "name": "Stop", "value": 3 }
+                      ]
+                    }
+                  }]
+                }]
+              },
+              "newRoomInfos": [{ "roomID": 1, "roomName": "Room" }],
+              "newDeviceInfos": [{
+                "deviceID": 100,
+                "deviceName": "Demo Cover",
+                "masterDeviceID": 0,
+                "deviceDesignation": "demo-cover",
+                "roomID": 1,
+                "manufacturer": "Maker"
+              }]
+            }
+            """);
+        response["newDeviceValues"] = new JArray(new JObject
+        {
+            ["deviceID"] = 100,
+            ["MasterDeviceID"] = 100,
+            ["value"] = value
+        });
         return new Message { Response = response };
     }
 }
