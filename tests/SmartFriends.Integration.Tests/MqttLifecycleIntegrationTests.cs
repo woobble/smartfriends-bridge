@@ -14,8 +14,10 @@ using SmartFriends.Api.Models;
 using SmartFriends.Api.Models.Commands;
 using SmartFriends.Covers;
 using SmartFriends.Covers.Configuration;
+using SmartFriends.Covers.Models;
 using SmartFriends.Covers.Persistence;
 using SmartFriends.Host;
+using SmartFriends.Host.Controllers;
 using SmartFriends.Mqtt;
 using SmartFriends.Mqtt.Models;
 using Xunit;
@@ -297,6 +299,13 @@ public sealed class MqttLifecycleIntegrationTests
             Assert.Equal("online", (await collector.ReadAsync("bridge/bridge/state", cancellationToken, "online")).Payload);
 
             Assert.True(await coordinator.CorrectPositionAsync(100, 25, cancellationToken));
+            Assert.Equal("25.0", (await collector.ReadAsync("bridge/sf_100/timed/position", cancellationToken,
+                payloadPredicate: payload => payload == "25.0")).Payload);
+            var correctedAttributes = Newtonsoft.Json.Linq.JObject.Parse(
+                (await collector.ReadAsync("bridge/sf_100/timed/attributes", cancellationToken,
+                    payloadPredicate: payload => Newtonsoft.Json.Linq.JObject.Parse(payload)
+                        .Value<string>("position_confidence") == "manually_corrected")).Payload);
+            Assert.NotNull(correctedAttributes.Value<DateTime?>("last_position_correction"));
             var priorSmartFriendsCommands = sessionClient.SentCommands.Count;
             using var publisher = new MqttClientFactory().CreateMqttClient();
             await publisher.ConnectAsync(new MqttClientOptionsBuilder()
@@ -330,6 +339,279 @@ public sealed class MqttLifecycleIntegrationTests
             await session.StopAsync(CancellationToken.None);
             Directory.Delete(dataPath, recursive: true);
         }
+    }
+
+    [Fact]
+    public async Task PushMovementDuringSessionRefreshRemainsAuthoritativeForTheTimedCoordinator()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var dataPath = Path.Combine(Path.GetTempPath(), $"smartfriends-refresh-cover-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dataPath);
+        File.WriteAllText(Path.Combine(dataPath, BridgeMqttClient.DeviceMapFile), """
+            [{"Id":100,"Type":"cover","Class":"shutter","PositionTracking":{"Mode":"Timed","OpenDurationSeconds":10,"CloseDurationSeconds":12,"EndstopMarginSeconds":0}}]
+            """);
+
+        using var sessionClient = new FakeSessionClient(useRollingShutter: true);
+        using var session = new Session(Options.Create(new Configuration { RefreshIntervalSeconds = 3_600 }),
+            NullLogger<Session>.Instance, sessionClient);
+        var readiness = Channel.CreateUnbounded<bool>();
+        session.ReadinessChanged += (_, ready) => readiness.Writer.TryWrite(ready);
+        await session.StartAsync(cancellationToken);
+        Assert.True(await ReadReadinessAsync(readiness.Reader, expected: true, cancellationToken));
+        await using var coordinator = new TimedCoverCoordinator(new SessionCoverAdapter(session),
+            new PositionStateStore(dataPath, NullLogger<PositionStateStore>.Instance),
+            new CoverConfigurationLoader(NullLogger<CoverConfigurationLoader>.Instance),
+            dataPath, NullLogger<TimedCoverCoordinator>.Instance);
+        await coordinator.StartAsync(cancellationToken);
+        Assert.True(await coordinator.CorrectPositionAsync(100, 50, cancellationToken));
+
+        var refreshStarted = NewSignal();
+        var releaseRefresh = new TaskCompletionSource<Message?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        sessionClient.ResponseHandler = (_, _) =>
+        {
+            refreshStarted.TrySetResult();
+            return releaseRefresh.Task;
+        };
+        var refresh = session.RefreshDevices(cancellationToken);
+        await refreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+        sessionClient.PublishDeviceUpdate(2);
+        await WaitUntilAsync(() => coordinator.GetState(100) is
+        { Motion: SmartFriends.Covers.Models.CoverMotionState.Uncertain }
+            && coordinator.GetState(100)!.Diagnostic?.Contains("external Down", StringComparison.Ordinal) == true);
+
+        releaseRefresh.TrySetResult(FakeSessionClient.CreateCoverFullRefresh(3));
+        await refresh;
+
+        Assert.Equal("Down", session.GetDevice(100)?.State?.Value);
+        Assert.Equal(CoverPositionConfidence.Uncertain, coordinator.GetState(100)!.Confidence);
+        Assert.Empty(sessionClient.SentCommands.OfType<SetDeviceValue>());
+        await coordinator.StopAsync(cancellationToken);
+        Directory.Delete(dataPath, recursive: true);
+    }
+
+    [Fact]
+    public async Task ExistingNativeRestSetStillUsesTheSmartFriendsSessionCommandPath()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var dataPath = Path.Combine(Path.GetTempPath(), $"smartfriends-native-rest-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dataPath);
+        File.WriteAllText(Path.Combine(dataPath, BridgeMqttClient.DeviceMapFile), """
+            [{"Id":100,"Type":"cover","Class":"shutter"}]
+            """);
+
+        using var sessionClient = new FakeSessionClient(useRollingShutter: true);
+        using var session = new Session(Options.Create(new Configuration { RefreshIntervalSeconds = 3_600 }),
+            NullLogger<Session>.Instance, sessionClient);
+        var readiness = Channel.CreateUnbounded<bool>();
+        session.ReadinessChanged += (_, ready) => readiness.Writer.TryWrite(ready);
+        await session.StartAsync(cancellationToken);
+        Assert.True(await ReadReadinessAsync(readiness.Reader, expected: true, cancellationToken));
+        await using var coordinator = new TimedCoverCoordinator(new SessionCoverAdapter(session),
+            new PositionStateStore(dataPath, NullLogger<PositionStateStore>.Instance),
+            new CoverConfigurationLoader(NullLogger<CoverConfigurationLoader>.Instance),
+            dataPath, NullLogger<TimedCoverCoordinator>.Instance);
+        await coordinator.StartAsync(cancellationToken);
+        var controller = new SmartFriendsController(NullLogger<SmartFriendsController>.Instance, session, coordinator);
+
+        Assert.False(coordinator.IsTimedCover(100));
+        Assert.True(await controller.Set(100, "rollingShutter", "Up", cancellationToken));
+        var command = Assert.IsType<SetDeviceValue>(Assert.Single(sessionClient.SentCommands.OfType<SetDeviceValue>()));
+        Assert.Equal(1, command.Value);
+        await coordinator.StopAsync(cancellationToken);
+        Directory.Delete(dataPath, recursive: true);
+    }
+
+    [Fact]
+    public async Task TimedCoverStopSchedulingSurvivesMqttOutageAndReconnectRestoresActiveAndCompletedState()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await using var broker = await IsolatedBroker.StartAsync();
+        var dataPath = Path.Combine(Path.GetTempPath(), $"smartfriends-timed-reconnect-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dataPath);
+        File.WriteAllText(Path.Combine(dataPath, BridgeMqttClient.DeviceMapFile), """
+            [{"Id":100,"Type":"cover","Class":"shutter","PositionTracking":{"Mode":"Timed","OpenDurationSeconds":8,"CloseDurationSeconds":1,"EndstopMarginSeconds":0,"UpdateIntervalMilliseconds":100}}]
+            """);
+
+        using var sessionClient = new FakeSessionClient(useRollingShutter: true);
+        using var session = new Session(Options.Create(new Configuration { RefreshIntervalSeconds = 3_600 }),
+            NullLogger<Session>.Instance, sessionClient);
+        var readiness = Channel.CreateUnbounded<bool>();
+        session.ReadinessChanged += (_, ready) => readiness.Writer.TryWrite(ready);
+        await session.StartAsync(cancellationToken);
+        Assert.True(await ReadReadinessAsync(readiness.Reader, expected: true, cancellationToken));
+
+        await using var coordinator = new TimedCoverCoordinator(new SessionCoverAdapter(session),
+            new PositionStateStore(dataPath, NullLogger<PositionStateStore>.Instance),
+            new CoverConfigurationLoader(NullLogger<CoverConfigurationLoader>.Instance),
+            dataPath, NullLogger<TimedCoverCoordinator>.Instance);
+        await coordinator.StartAsync(cancellationToken);
+
+        var mqttConfig = new MqttConfiguration
+        {
+            Enabled = true,
+            DataPath = dataPath,
+            BaseTopic = "bridge",
+            Server = IPAddress.Loopback.ToString(),
+            Port = broker.Port,
+            ProtocolVersion = "V500",
+            ReconnectMinimumSeconds = 1,
+            ReconnectMaximumSeconds = 1
+        };
+        var mqttOptions = Options.Create(mqttConfig);
+        var mqttLogs = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var mqtt = new BridgeMqttClient(mqttOptions, new CapturingLogger<BridgeMqttClient>(mqttLogs),
+            new TypeTemplateEngine(mqttOptions), coordinator);
+        await using var mqttLifetime = mqtt;
+        var service = new MqttClientService(new CapturingLogger<MqttClientService>(mqttLogs), session, mqttOptions, mqtt, coordinator);
+        await using var serviceLifetime = service;
+        var connectionChanges = Channel.CreateUnbounded<bool>();
+        mqtt.ConnectionStateChanged += (_, connected) => connectionChanges.Writer.TryWrite(connected);
+
+        try
+        {
+            await service.StartAsync(cancellationToken);
+            await ReadConnectionStateAsync(connectionChanges.Reader, expected: true, cancellationToken);
+
+            using var initialObserver = await ConnectObserverAsync(broker.Port, "timed-initial", cancellationToken);
+            var initialMessages = Channel.CreateUnbounded<ReceivedMessage>();
+            initialObserver.ApplicationMessageReceivedAsync += args =>
+            {
+                initialMessages.Writer.TryWrite(new ReceivedMessage(args.ApplicationMessage.Topic,
+                    Encoding.UTF8.GetString(args.ApplicationMessage.Payload.ToArray()), args.ApplicationMessage.Retain));
+                return Task.CompletedTask;
+            };
+            await SubscribeAsync(initialObserver, cancellationToken);
+            var initialCollector = new MessageCollector(initialMessages.Reader);
+            Assert.Equal("online", (await initialCollector.ReadAsync("bridge/bridge/state", cancellationToken, "online")).Payload);
+
+            Assert.True(await coordinator.CorrectPositionAsync(100, 0, cancellationToken));
+            using var firstPublisher = new MqttClientFactory().CreateMqttClient();
+            await firstPublisher.ConnectAsync(new MqttClientOptionsBuilder()
+                .WithTcpServer(IPAddress.Loopback.ToString(), broker.Port)
+                .WithClientId($"timed-open-publisher-{Guid.NewGuid():N}")
+                .Build(), cancellationToken);
+            await firstPublisher.PublishAsync(new MqttApplicationMessageBuilder()
+                .WithTopic("bridge/sf_100/rollingShutter/set")
+                .WithPayload("Up")
+                .Build(), cancellationToken);
+            await WaitUntilAsync(() => coordinator.GetState(100) is { Motion: SmartFriends.Covers.Models.CoverMotionState.Opening }
+                && sessionClient.SentCommands.OfType<SetDeviceValue>().Count() == 1);
+
+            await initialObserver.DisconnectAsync(new MqttClientDisconnectOptions(), cancellationToken);
+            await firstPublisher.DisconnectAsync(new MqttClientDisconnectOptions(), cancellationToken);
+            await broker.StopAsync();
+            await ReadConnectionStateAsync(connectionChanges.Reader, expected: false, cancellationToken);
+            await broker.RestartAsync();
+            await ReadConnectionStateAsync(connectionChanges.Reader, expected: true, cancellationToken);
+
+            using var activeObserver = await ConnectObserverAsync(broker.Port, "timed-active-reconnect", cancellationToken);
+            var activeMessages = Channel.CreateUnbounded<ReceivedMessage>();
+            activeObserver.ApplicationMessageReceivedAsync += args =>
+            {
+                activeMessages.Writer.TryWrite(new ReceivedMessage(args.ApplicationMessage.Topic,
+                    Encoding.UTF8.GetString(args.ApplicationMessage.Payload.ToArray()), args.ApplicationMessage.Retain));
+                return Task.CompletedTask;
+            };
+            await SubscribeAsync(activeObserver, cancellationToken);
+            var activeCollector = new MessageCollector(activeMessages.Reader);
+            Assert.Equal("opening", (await activeCollector.ReadAsync("bridge/sf_100/timed/state", cancellationToken, "opening")).Payload);
+            var activePosition = double.Parse((await activeCollector.ReadAsync("bridge/sf_100/timed/position", cancellationToken,
+                payloadPredicate: payload => double.TryParse(payload, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var value) && value is > 0 and < 100)).Payload,
+                System.Globalization.CultureInfo.InvariantCulture);
+            Assert.InRange(activePosition, 0.1, 99.9);
+            Assert.DoesNotContain(sessionClient.SentCommands.OfType<SetDeviceValue>(), command => command.Value == 3);
+
+            await WaitUntilAsync(() => coordinator.GetState(100) is { Motion: SmartFriends.Covers.Models.CoverMotionState.Open }
+                && sessionClient.SentCommands.OfType<SetDeviceValue>().Count(command => command.Value == 3) == 1,
+                TimeSpan.FromSeconds(10));
+            Assert.Equal("open", (await activeCollector.ReadAsync("bridge/sf_100/timed/state", cancellationToken, "open")).Payload);
+            Assert.Equal("100.0", (await activeCollector.ReadAsync("bridge/sf_100/timed/position", cancellationToken, "100.0")).Payload);
+
+            Assert.True(await coordinator.CorrectPositionAsync(100, 100, cancellationToken));
+            using var secondPublisher = new MqttClientFactory().CreateMqttClient();
+            await secondPublisher.ConnectAsync(new MqttClientOptionsBuilder()
+                .WithTcpServer(IPAddress.Loopback.ToString(), broker.Port)
+                .WithClientId($"timed-close-publisher-{Guid.NewGuid():N}")
+                .Build(), cancellationToken);
+            await secondPublisher.PublishAsync(new MqttApplicationMessageBuilder()
+                .WithTopic("bridge/sf_100/rollingShutter/set")
+                .WithPayload("Down")
+                .Build(), cancellationToken);
+            await WaitUntilAsync(() => coordinator.GetState(100) is { Motion: SmartFriends.Covers.Models.CoverMotionState.Closing }
+                && sessionClient.SentCommands.OfType<SetDeviceValue>().Count() == 3);
+
+            await activeObserver.DisconnectAsync(new MqttClientDisconnectOptions(), cancellationToken);
+            await secondPublisher.DisconnectAsync(new MqttClientDisconnectOptions(), cancellationToken);
+            await broker.StopAsync();
+            await ReadConnectionStateAsync(connectionChanges.Reader, expected: false, cancellationToken);
+            await WaitUntilAsync(() => coordinator.GetState(100) is { Motion: SmartFriends.Covers.Models.CoverMotionState.Closed }
+                && sessionClient.SentCommands.OfType<SetDeviceValue>().Count(command => command.Value == 3) == 2);
+            var commandCountAfterMove = sessionClient.SentCommands.OfType<SetDeviceValue>().Count();
+
+            await broker.RestartAsync();
+            await ReadConnectionStateAsync(connectionChanges.Reader, expected: true, cancellationToken);
+            using var completedObserver = await ConnectObserverAsync(broker.Port, "timed-completed-reconnect", cancellationToken);
+            var completedMessages = Channel.CreateUnbounded<ReceivedMessage>();
+            completedObserver.ApplicationMessageReceivedAsync += args =>
+            {
+                completedMessages.Writer.TryWrite(new ReceivedMessage(args.ApplicationMessage.Topic,
+                    Encoding.UTF8.GetString(args.ApplicationMessage.Payload.ToArray()), args.ApplicationMessage.Retain));
+                return Task.CompletedTask;
+            };
+            await SubscribeAsync(completedObserver, cancellationToken);
+            var completedCollector = new MessageCollector(completedMessages.Reader);
+            try
+            {
+                Assert.Equal("closed", (await completedCollector.ReadAsync("bridge/sf_100/timed/state", cancellationToken, "closed")).Payload);
+                Assert.Equal("0.0", (await completedCollector.ReadAsync("bridge/sf_100/timed/position", cancellationToken, "0.0")).Payload);
+            }
+            catch (Exception exception)
+            {
+                throw new InvalidOperationException(
+                    $"Final MQTT reconnect timed state missing. Runtime={coordinator.GetState(100)}; "
+                    + $"TimedCover={coordinator.IsTimedCover(100)}; "
+                    + $"Commands={string.Join(',', sessionClient.SentCommands.OfType<SetDeviceValue>().Select(x => x.Value))}; "
+                    + $"Logs={string.Join(" | ", mqttLogs)}", exception);
+            }
+            Assert.Equal(commandCountAfterMove, sessionClient.SentCommands.OfType<SetDeviceValue>().Count());
+
+            await completedObserver.DisconnectAsync(new MqttClientDisconnectOptions(), cancellationToken);
+        }
+        finally
+        {
+            await service.StopAsync(CancellationToken.None);
+            await coordinator.StopAsync(CancellationToken.None);
+            await session.StopAsync(CancellationToken.None);
+            await mqtt.Close(CancellationToken.None);
+            await broker.StopAsync();
+            Directory.Delete(dataPath, recursive: true);
+        }
+    }
+
+    private static async Task<IMqttClient> ConnectObserverAsync(int port, string prefix, CancellationToken cancellationToken)
+    {
+        var client = new MqttClientFactory().CreateMqttClient();
+        try
+        {
+            await client.ConnectAsync(new MqttClientOptionsBuilder()
+                .WithTcpServer(IPAddress.Loopback.ToString(), port)
+                .WithClientId($"{prefix}-{Guid.NewGuid():N}")
+                .Build(), cancellationToken);
+            return client;
+        }
+        catch
+        {
+            client.Dispose();
+            throw;
+        }
+    }
+
+    private static async Task ReadConnectionStateAsync(ChannelReader<bool> changes, bool expected, CancellationToken cancellationToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        while (await changes.ReadAsync(timeout.Token) != expected) { }
     }
 
     private static async Task SubscribeAsync(IMqttClient client, CancellationToken cancellationToken)
@@ -407,9 +689,9 @@ public sealed class MqttLifecycleIntegrationTests
         }
     }
 
-    private static async Task WaitUntilAsync(Func<bool> condition)
+    private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan? timeout = null)
     {
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        var deadline = DateTime.UtcNow + (timeout ?? TimeSpan.FromSeconds(5));
         while (!condition())
         {
             if (DateTime.UtcNow >= deadline) throw new TimeoutException("The timed cover state did not reach the expected value.");

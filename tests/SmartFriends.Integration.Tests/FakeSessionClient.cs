@@ -15,6 +15,7 @@ internal sealed class FakeSessionClient : IClient
     public bool Connected { get; private set; }
     public string? GatewayDevice => "Integration Gateway";
     public System.Collections.Concurrent.ConcurrentQueue<CommandBase> SentCommands { get; } = new();
+    public Func<CommandBase, CancellationToken, Task<Message?>>? ResponseHandler { get; set; }
     public event EventHandler<DeviceValue>? DeviceUpdated;
     public event EventHandler<Message>? MessageReceived;
     public event EventHandler<bool>? ConnectionStateChanged;
@@ -54,9 +55,12 @@ internal sealed class FakeSessionClient : IClient
     public async Task SendAndReceiveCommand<T>(CommandBase command, Func<T?, Task> action, int timeout = 2500, CancellationToken cancellationToken = default)
     {
         await SendCommand(command, cancellationToken);
-        var response = _useRollingShutter
-            ? CreateCoverFullRefresh(Interlocked.Read(ref _currentValue))
-            : CreateFullRefresh(Interlocked.Read(ref _currentValue));
+        var response = ResponseHandler == null
+            ? _useRollingShutter
+                ? CreateCoverFullRefresh(Interlocked.Read(ref _currentValue))
+                : CreateFullRefresh(Interlocked.Read(ref _currentValue))
+            : await ResponseHandler(command, cancellationToken)
+                ?? throw new TimeoutException($"No response for {command.Command}.");
         if (!command.IsReponse(response)) throw new TimeoutException($"No response for {command.Command}.");
         var value = typeof(T) == typeof(Message) ? (T)(object)response : response.Response.ToObject<T>();
         await action(value);
@@ -125,7 +129,7 @@ internal sealed class FakeSessionClient : IClient
         return new Message { Response = response };
     }
 
-    private static Message CreateCoverFullRefresh(long value)
+    public static Message CreateCoverFullRefresh(long value)
     {
         var response = JObject.Parse("""
             {

@@ -288,6 +288,115 @@ public sealed class MqttClientIntegrationTests
     }
 
     [Fact]
+    public async Task MixedNativeAndMultipleMovingTimedCoversPublishIndependentStatesAndDiagnostics()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await using var broker = await IsolatedBroker.StartAsync();
+        var dataPath = CreateDataDirectory();
+        try
+        {
+            var firstTimed = new TimedCoverSnapshot(100, 25.25, CoverMotionState.Opening,
+                CoverPositionConfidence.Estimated, 80, true, null, null, null, DateTimeOffset.UnixEpoch);
+            var secondTimed = new TimedCoverSnapshot(101, 63.75, CoverMotionState.Closing,
+                CoverPositionConfidence.Estimated, 20, true, null, null, null, DateTimeOffset.UnixEpoch);
+            var coverService = new FakeTimedCoverService(firstTimed, secondTimed);
+            var deviceMap = """
+                [
+                  {"Id":100,"Type":"cover","Class":"shutter","PositionTracking":{"Mode":"Timed","OpenDurationSeconds":10,"CloseDurationSeconds":12}},
+                  {"Id":101,"Type":"cover","Class":"shutter","PositionTracking":{"Mode":"Timed","OpenDurationSeconds":11,"CloseDurationSeconds":13}},
+                  {"Id":102,"Type":"cover","Class":"shutter"}
+                ]
+                """;
+            var bridge = CreateTimedBridge(broker.Port, dataPath, coverService, deviceMap);
+            await using var bridgeLifetime = bridge;
+            var connected = NewSignal();
+            bridge.ConnectionStateChanged += (_, state) =>
+            {
+                if (state) connected.TrySetResult();
+            };
+            bridge.RelayAction = (id, kind, payload) => coverService.HandleCommandAsync(id, kind, payload);
+            await bridge.Start(cancellationToken);
+            await connected.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+
+            using var observer = new MqttClientFactory().CreateMqttClient();
+            var messages = Channel.CreateUnbounded<ReceivedMessage>();
+            observer.ApplicationMessageReceivedAsync += args =>
+            {
+                messages.Writer.TryWrite(new ReceivedMessage(args.ApplicationMessage.Topic,
+                    Encoding.UTF8.GetString(args.ApplicationMessage.Payload.ToArray()), args.ApplicationMessage.Retain));
+                return Task.CompletedTask;
+            };
+            await observer.ConnectAsync(new MqttClientOptionsBuilder()
+                .WithTcpServer(IPAddress.Loopback.ToString(), broker.Port)
+                .WithClientId($"mixed-cover-observer-{Guid.NewGuid():N}")
+                .Build(), cancellationToken);
+            await observer.SubscribeAsync(new MqttTopicFilterBuilder()
+                .WithTopic("homeassistant/#")
+                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+                .WithRetainAsPublished()
+                .Build(), cancellationToken);
+            await observer.SubscribeAsync(new MqttTopicFilterBuilder()
+                .WithTopic("bridge/#")
+                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+                .WithRetainAsPublished()
+                .Build(), cancellationToken);
+            var collector = new MessageCollector(messages.Reader);
+
+            bridge.MarkStateRevision(1);
+            Assert.True(await bridge.SynchronizeAsync(
+                [CreateTimedCoverMaster(100), CreateTimedCoverMaster(101), CreateNativeCoverMaster(102)],
+                1, includeDiscovery: true, cancellationToken, coverService.GetStates()));
+
+            var firstDiscovery = Newtonsoft.Json.Linq.JObject.Parse(
+                (await collector.ReadAsync("homeassistant/cover/sf_100/shutter/config", cancellationToken)).Payload);
+            var secondDiscovery = Newtonsoft.Json.Linq.JObject.Parse(
+                (await collector.ReadAsync("homeassistant/cover/sf_101/shutter/config", cancellationToken)).Payload);
+            var nativeDiscovery = Newtonsoft.Json.Linq.JObject.Parse(
+                (await collector.ReadAsync("homeassistant/cover/sf_102/shutter/config", cancellationToken)).Payload);
+            Assert.Equal("sf_100_cover_bridge", firstDiscovery.Value<string>("unique_id"));
+            Assert.Equal("sf_101_cover_bridge", secondDiscovery.Value<string>("unique_id"));
+            Assert.Equal("bridge/sf_100/timed/position", firstDiscovery.Value<string>("position_topic"));
+            Assert.Equal("bridge/sf_101/timed/position", secondDiscovery.Value<string>("position_topic"));
+            Assert.Null(firstDiscovery["position_template"]);
+            Assert.Equal("sf_102_cover_bridge", nativeDiscovery.Value<string>("unique_id"));
+            Assert.Equal("bridge/sf_102/position", nativeDiscovery.Value<string>("position_topic"));
+            Assert.NotNull(nativeDiscovery["position_template"]);
+            Assert.Equal("37", (await collector.ReadAsync("bridge/sf_102/position", cancellationToken)).Payload);
+
+            Assert.Equal("opening", (await collector.ReadAsync("bridge/sf_100/timed/state", cancellationToken)).Payload);
+            Assert.Equal("25.3", (await collector.ReadAsync("bridge/sf_100/timed/position", cancellationToken)).Payload);
+            Assert.Equal("closing", (await collector.ReadAsync("bridge/sf_101/timed/state", cancellationToken)).Payload);
+            Assert.Equal("63.8", (await collector.ReadAsync("bridge/sf_101/timed/position", cancellationToken)).Payload);
+
+            var correctedAt = DateTimeOffset.UtcNow;
+            coverService.SetState(new TimedCoverSnapshot(100, 50, CoverMotionState.Stopped,
+                CoverPositionConfidence.ManuallyCorrected, null, true, correctedAt, null, null, correctedAt));
+            await bridge.PublishTimedCoverStatesAsync(coverService.GetStates(), cancellationToken);
+            Assert.Equal("50.0", (await collector.ReadAsync("bridge/sf_100/timed/position", cancellationToken,
+                payload => payload == "50.0")).Payload);
+            var correctedAttributes = Newtonsoft.Json.Linq.JObject.Parse(
+                (await collector.ReadAsync("bridge/sf_100/timed/attributes", cancellationToken,
+                    payload => Newtonsoft.Json.Linq.JObject.Parse(payload).Value<string>("position_confidence") == "manually_corrected")).Payload);
+            Assert.NotNull(correctedAttributes.Value<DateTime?>("last_position_correction"));
+
+            var calibrationAt = DateTimeOffset.UtcNow;
+            coverService.SetState(new TimedCoverSnapshot(100, 100, CoverMotionState.Open,
+                CoverPositionConfidence.Estimated, null, true, correctedAt, calibrationAt, null, calibrationAt));
+            await bridge.PublishTimedCoverStatesAsync(coverService.GetStates(), cancellationToken);
+            var calibratedAttributes = Newtonsoft.Json.Linq.JObject.Parse(
+                (await collector.ReadAsync("bridge/sf_100/timed/attributes", cancellationToken,
+                    payload => Newtonsoft.Json.Linq.JObject.Parse(payload).Value<string>("calibration_status") == "endstop_calibrated")).Payload);
+            Assert.Equal(calibrationAt.UtcDateTime, calibratedAttributes.Value<DateTime?>("last_endstop_calibration"));
+
+            await observer.DisconnectAsync(new MqttClientDisconnectOptions(), cancellationToken);
+        }
+        finally
+        {
+            Directory.Delete(dataPath, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task NewerStateRevisionSupersedesSynchronizationAlreadyInProgress()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
@@ -629,9 +738,9 @@ public sealed class MqttClientIntegrationTests
         return new BridgeMqttClient(options, NullLogger<BridgeMqttClient>.Instance, templates);
     }
 
-    private static BridgeMqttClient CreateTimedBridge(int port, string dataPath, ITimedCoverService coverService)
+    private static BridgeMqttClient CreateTimedBridge(int port, string dataPath, ITimedCoverService coverService, string? deviceMap = null)
     {
-        File.WriteAllText(Path.Combine(dataPath, BridgeMqttClient.DeviceMapFile), """
+        File.WriteAllText(Path.Combine(dataPath, BridgeMqttClient.DeviceMapFile), deviceMap ?? """
             [{"Id":100,"Type":"cover","Class":"shutter","Parameters":{"name":"Study blind","icon":"mdi:blinds","command_topic":"wrong/command","position_topic":"wrong/position","position_template":"{{ 100 - value }}"},"PositionTracking":{"Mode":"Timed","OpenDurationSeconds":24.5,"CloseDurationSeconds":22.8}}]
             """);
         var options = Options.Create(new MqttConfiguration
@@ -647,11 +756,11 @@ public sealed class MqttClientIntegrationTests
         return new BridgeMqttClient(options, NullLogger<BridgeMqttClient>.Instance, templates, coverService);
     }
 
-    private static DeviceMaster CreateTimedCoverMaster()
+    private static DeviceMaster CreateTimedCoverMaster(int deviceId = 100)
     {
         var motor = new DeviceInfo
         {
-            DeviceId = 1100,
+            DeviceId = deviceId + 1000,
             DeviceName = "Study blind motor",
             MasterDeviceId = 0,
             RoomId = 1,
@@ -672,7 +781,51 @@ public sealed class MqttClientIntegrationTests
                 }
             }
         };
-        return new DeviceMaster(100, new RoomInfo { RoomId = 1, RoomName = "Study" }, [motor]);
+        return new DeviceMaster(deviceId, new RoomInfo { RoomId = 1, RoomName = "Study" }, [motor]);
+    }
+
+    private static DeviceMaster CreateNativeCoverMaster(int deviceId)
+    {
+        var motor = new DeviceInfo
+        {
+            DeviceId = deviceId + 1000,
+            DeviceName = "Native blind motor",
+            MasterDeviceId = 0,
+            RoomId = 1,
+            Manufacturer = "Maker",
+            Definition = new DeviceDefinition
+            {
+                DeviceDesignation = "native-blind",
+                DeviceType = new DeviceType
+                {
+                    Kind = "rollingShutter",
+                    SwitchingValues =
+                    [
+                        new SwitchingValue { Name = "Up", Value = 1 },
+                        new SwitchingValue { Name = "Down", Value = 2 },
+                        new SwitchingValue { Name = "Stop", Value = 3 }
+                    ]
+                }
+            }
+        };
+        var position = new DeviceInfo
+        {
+            DeviceId = deviceId + 2000,
+            DeviceName = "Native blind position",
+            MasterDeviceId = deviceId,
+            FirstLevel = true,
+            RoomId = 1,
+            Definition = new DeviceDefinition
+            {
+                DeviceDesignation = "native-position",
+                DeviceType = new DeviceType { Kind = "position", Min = 0, Max = 100 }
+            }
+        };
+        var master = new DeviceMaster(deviceId, new RoomInfo { RoomId = 1, RoomName = "Study" }, [motor, position]);
+        master.SetValues(
+            new DeviceValue { DeviceId = motor.DeviceId, MasterDeviceId = deviceId, Value = new FuzzyValue("Stop") },
+            new DeviceValue { DeviceId = position.DeviceId, MasterDeviceId = deviceId, Value = new FuzzyValue(37L) });
+        return master;
     }
 
     private static DeviceMaster CreateDeviceMaster(bool hasValues, long value = 1)
@@ -754,19 +907,23 @@ public sealed class MqttClientIntegrationTests
 
     private sealed record ReceivedMessage(string Topic, string Payload, bool Retained);
 
-    private sealed class FakeTimedCoverService(TimedCoverSnapshot state) : ITimedCoverService
+    private sealed class FakeTimedCoverService : ITimedCoverService
     {
         private readonly object _gate = new();
-        private TimedCoverSnapshot _state = state;
+        private readonly Dictionary<int, TimedCoverSnapshot> _states;
+
+        public FakeTimedCoverService(TimedCoverSnapshot state, params TimedCoverSnapshot[] additionalStates) =>
+            _states = new[] { state }.Concat(additionalStates).ToDictionary(x => x.DeviceId);
+
         public event EventHandler<TimedCoverSnapshot>? StateChanged { add { } remove { } }
         public TaskCompletionSource<(int DeviceId, string? Kind, string Payload)> NextCommand { get; private set; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public bool IsManaged(int deviceId) => deviceId == 100;
-        public bool IsTimedCover(int deviceId) => deviceId == 100;
+        public bool IsManaged(int deviceId) { lock (_gate) return _states.ContainsKey(deviceId); }
+        public bool IsTimedCover(int deviceId) { lock (_gate) return _states.ContainsKey(deviceId); }
         public string? GetConfigurationError(int deviceId) => null;
-        public TimedCoverSnapshot? GetState(int deviceId) => deviceId == 100 ? _state : null;
-        public IReadOnlyList<TimedCoverSnapshot> GetStates() => [_state];
+        public TimedCoverSnapshot? GetState(int deviceId) { lock (_gate) return _states.GetValueOrDefault(deviceId); }
+        public IReadOnlyList<TimedCoverSnapshot> GetStates() { lock (_gate) return _states.Values.OrderBy(x => x.DeviceId).ToArray(); }
         public Task<bool> CorrectPositionAsync(int deviceId, double position, CancellationToken cancellationToken = default) => Task.FromResult(true);
         public Task<bool> CalibrateToEndstopAsync(int deviceId, CoverEndpoint endpoint, CancellationToken cancellationToken = default) => Task.FromResult(true);
 
@@ -784,7 +941,7 @@ public sealed class MqttClientIntegrationTests
 
         public void SetState(TimedCoverSnapshot newState)
         {
-            lock (_gate) _state = newState;
+            lock (_gate) _states[newState.DeviceId] = newState;
         }
 
         public TaskCompletionSource<(int DeviceId, string? Kind, string Payload)> NewCommandSignal() =>

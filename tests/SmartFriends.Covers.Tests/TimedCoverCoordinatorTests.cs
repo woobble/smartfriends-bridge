@@ -96,6 +96,23 @@ public sealed class TimedCoverCoordinatorTests
     }
 
     [Fact]
+    public async Task TargetAtTheCurrentEstimateDoesNotStartUnnecessaryMovement()
+    {
+        using var directory = new TemporaryDirectory();
+        WriteMap(directory.Path, [100]);
+        var session = new FakeCoverSession([100]);
+        await using var coordinator = CreateCoordinator(directory.Path, session, new ManualTimeProvider());
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.True(await coordinator.CorrectPositionAsync(100, 50, TestContext.Current.CancellationToken));
+
+        Assert.True(await coordinator.HandleCommandAsync(100, "position", "50", TestContext.Current.CancellationToken));
+
+        Assert.Empty(session.Commands);
+        Assert.Equal(50, coordinator.GetState(100)!.Position);
+        Assert.Equal(CoverMotionState.Stopped, coordinator.GetState(100)!.Motion);
+    }
+
+    [Fact]
     public async Task ConcurrentCommandsForOneCoverAreSerializedAndEachNewDirectionSupersedesThePriorTimer()
     {
         using var directory = new TemporaryDirectory();
@@ -293,6 +310,59 @@ public sealed class TimedCoverCoordinatorTests
     }
 
     [Fact]
+    public async Task StationaryPositionRestoresWithoutSendingAnUnsolicitedCommand()
+    {
+        using var directory = new TemporaryDirectory();
+        WriteMap(directory.Path, [100]);
+        var settings = Assert.Single(new CoverConfigurationLoader(NullLogger.Instance).Load(directory.Path).Values).TimedSettings!;
+        await new PositionStateStore(directory.Path, NullLogger.Instance).SaveAsync(100,
+            new PersistedCoverState(42.25, CoverMotionState.Stopped, CoverPositionConfidence.Estimated,
+                null, null, null, DateTimeOffset.UnixEpoch),
+            settings.ConfigurationFingerprint, TestContext.Current.CancellationToken);
+        var session = new FakeCoverSession([100]);
+        await using var coordinator = CreateCoordinator(directory.Path, session, new ManualTimeProvider());
+
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+
+        var restored = coordinator.GetState(100)!;
+        Assert.Equal(42.25, restored.Position);
+        Assert.Equal(CoverMotionState.Stopped, restored.Motion);
+        Assert.Equal(CoverPositionConfidence.Estimated, restored.Confidence);
+        Assert.Empty(session.Commands);
+    }
+
+    [Fact]
+    public async Task ChangingTrackingModeAwayAndBackInvalidatesTheSavedPosition()
+    {
+        using var directory = new TemporaryDirectory();
+        WriteMap(directory.Path, [100], openSeconds: 10, closeSeconds: 12);
+        var timedSettings = Assert.Single(new CoverConfigurationLoader(NullLogger.Instance).Load(directory.Path).Values).TimedSettings!;
+        await new PositionStateStore(directory.Path, NullLogger.Instance).SaveAsync(100,
+            new PersistedCoverState(50, CoverMotionState.Stopped, CoverPositionConfidence.Estimated,
+                null, null, null, DateTimeOffset.UnixEpoch),
+            timedSettings.ConfigurationFingerprint, TestContext.Current.CancellationToken);
+        File.WriteAllText(Path.Combine(directory.Path, CoverConfigurationLoader.DeviceMapFile),
+            "[{\"Id\":100,\"Type\":\"cover\",\"PositionTracking\":{\"Mode\":\"Native\"}}]");
+
+        var nativeSession = new FakeCoverSession([100]);
+        await using (var nativeCoordinator = CreateCoordinator(directory.Path, nativeSession, new ManualTimeProvider()))
+        {
+            await nativeCoordinator.StartAsync(TestContext.Current.CancellationToken);
+            Assert.False(nativeCoordinator.IsTimedCover(100));
+            Assert.Empty(nativeSession.Commands);
+        }
+
+        WriteMap(directory.Path, [100], openSeconds: 10, closeSeconds: 12);
+        var timedSession = new FakeCoverSession([100]);
+        await using var restoredCoordinator = CreateCoordinator(directory.Path, timedSession, new ManualTimeProvider());
+        await restoredCoordinator.StartAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(CoverMotionState.Uncertain, restoredCoordinator.GetState(100)!.Motion);
+        Assert.Equal(CoverPositionConfidence.Uncertain, restoredCoordinator.GetState(100)!.Confidence);
+        Assert.Empty(timedSession.Commands);
+    }
+
+    [Fact]
     public async Task ChangedTravelCalibrationInvalidatesTheEstimateAndOldEndstopTimestamp()
     {
         using var directory = new TemporaryDirectory();
@@ -339,6 +409,32 @@ public sealed class TimedCoverCoordinatorTests
         Assert.Contains("external Down", secondChange.Diagnostic);
         Assert.False(changes.Reader.TryRead(out _));
         Assert.Empty(session.Commands);
+    }
+
+    [Fact]
+    public async Task OutOfOrderSmartFriendsUpdatesDoNotOverrideNewerCorrections()
+    {
+        using var directory = new TemporaryDirectory();
+        WriteMap(directory.Path, [100]);
+        var session = new FakeCoverSession([100]);
+        await using var coordinator = CreateCoordinator(directory.Path, session, new ManualTimeProvider());
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.True(await coordinator.CorrectPositionAsync(100, 50, TestContext.Current.CancellationToken));
+
+        session.PublishDeviceUpdate(100, 1L, counter: 1, valueTimestamp: 20);
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Uncertain);
+        Assert.True(await coordinator.CorrectPositionAsync(100, 50, TestContext.Current.CancellationToken));
+        var changes = System.Threading.Channels.Channel.CreateUnbounded<TimedCoverSnapshot>();
+        coordinator.StateChanged += (_, state) => changes.Writer.TryWrite(state);
+
+        session.PublishDeviceUpdate(100, 2L, counter: 2, valueTimestamp: 19);
+        session.PublishDeviceUpdate(100, 1L, counter: 3, valueTimestamp: 21);
+        var acceptedUpdate = await changes.Reader.ReadAsync(TestContext.Current.CancellationToken).AsTask()
+            .WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
+
+        Assert.Contains("external Up", acceptedUpdate.Diagnostic);
+        Assert.False(changes.Reader.TryRead(out _));
+        Assert.Equal(CoverMotionState.Uncertain, coordinator.GetState(100)!.Motion);
     }
 
     private static TimedCoverCoordinator CreateCoordinator(string dataPath, FakeCoverSession session, TimeProvider time) =>

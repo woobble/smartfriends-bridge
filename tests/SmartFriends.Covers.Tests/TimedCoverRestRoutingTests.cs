@@ -36,6 +36,8 @@ public sealed class TimedCoverRestRoutingTests
         Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(corrected);
         Assert.Equal(25, coordinator.GetState(100)!.Position);
 
+        Assert.False(await controller.Set(100, "position", "101", TestContext.Current.CancellationToken));
+        Assert.Empty(fakeCoverSession.Commands);
         Assert.True(await controller.Set(100, "position", "75", TestContext.Current.CancellationToken));
         Assert.Equal((100, "rollingShutter", "Up"), Assert.Single(fakeCoverSession.Commands));
         Assert.Equal(CoverMotionState.Opening, coordinator.GetState(100)!.Motion);
