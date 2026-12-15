@@ -10,4 +10,9 @@ public class Configuration
     public string CSymbolAddon { get; set; } = "i";
     public string ShcVersion { get; set; } = "3.4.4";
     public string ShApiVersion { get; set; } = "3.3";
+    public int ConnectionTimeoutSeconds { get; set; } = 10;
+    public int ResponseTimeoutMilliseconds { get; set; } = 5000;
+    public int RefreshIntervalSeconds { get; set; } = 5;
+    public int ReconnectMinimumSeconds { get; set; } = 1;
+    public int ReconnectMaximumSeconds { get; set; } = 60;
 }

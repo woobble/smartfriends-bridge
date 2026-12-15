@@ -11,4 +11,7 @@ public class MqttConfiguration
     public string Password { get; set; } = string.Empty;
     public bool UseSsl { get; set; }
     public string? ProtocolVersion { get; set; } = null;
+    public int ConnectionTimeoutSeconds { get; set; } = 10;
+    public int ReconnectMinimumSeconds { get; set; } = 1;
+    public int ReconnectMaximumSeconds { get; set; } = 60;
 }

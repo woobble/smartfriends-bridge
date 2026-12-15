@@ -14,7 +14,7 @@ public class DeviceRegistration
     public string StateTopic { get; set; } = string.Empty;
 
     [JsonProperty("qos")]
-    public int Qos { get; set; }
+    public int Qos { get; set; } = 1;
 
     [JsonProperty("availability")]
     public Availability Availability { get; set; } = new();

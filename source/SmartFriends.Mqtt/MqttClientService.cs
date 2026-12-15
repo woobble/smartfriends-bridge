@@ -3,19 +3,34 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using SmartFriends.Api;
 using SmartFriends.Api.JsonConvertes;
-using SmartFriends.Api.Models;
 using SmartFriends.Mqtt.Models;
+using System.Globalization;
+using System.Threading.Channels;
 
 namespace SmartFriends.Mqtt;
 
-public class MqttClientService : IHostedService
+public sealed class MqttClientService : IHostedService, IAsyncDisposable
 {
     private readonly ILogger<MqttClientService> _logger;
     private readonly Session _smartfriendsSession;
     private readonly MqttConfiguration _mqttConfig;
     private readonly MqttClient _mqttClient;
+    private readonly Channel<byte> _signals = Channel.CreateBounded<byte>(new BoundedChannelOptions(1)
+    {
+        FullMode = BoundedChannelFullMode.DropWrite,
+        SingleReader = true,
+        SingleWriter = false
+    });
+    private CancellationTokenSource? _stopping;
+    private Task? _coordinatorTask;
+    private int _fullSyncRequested;
+    private int _bridgeOnline;
 
-    public MqttClientService(ILogger<MqttClientService> logger, Session smartfriendsSession, IOptions<MqttConfiguration> mqttConfig, MqttClient mqttClient)
+    public MqttClientService(
+        ILogger<MqttClientService> logger,
+        Session smartfriendsSession,
+        IOptions<MqttConfiguration> mqttConfig,
+        MqttClient mqttClient)
     {
         _logger = logger;
         _smartfriendsSession = smartfriendsSession;
@@ -27,66 +42,190 @@ public class MqttClientService : IHostedService
     {
         if (!_mqttConfig.Enabled) return;
 
-        _logger.LogInformation("MQTT StartAsync method called.");
-
+        _logger.LogInformation("MQTT coordinator starting.");
         _mqttClient.RelayAction = ReplyActionRelay;
-        while (!await _mqttClient.Open() && !cancellationToken.IsCancellationRequested)
+        _smartfriendsSession.ReadinessChanged += SessionReadinessChanged;
+        _smartfriendsSession.StateChanged += SessionStateChanged;
+        _mqttClient.ConnectionStateChanged += MqttConnectionStateChanged;
+        _mqttClient.HomeAssistantBirthReceived += HomeAssistantBirthReceived;
+
+        _stopping = new CancellationTokenSource();
+        _coordinatorTask = RunCoordinatorAsync(_stopping.Token);
+        try
         {
-            await Task.Delay(100, cancellationToken);
+            await _mqttClient.Start(cancellationToken);
+        }
+        catch
+        {
+            await StopAsync(CancellationToken.None);
+            throw;
         }
 
-        while (!_smartfriendsSession.Ready && !cancellationToken.IsCancellationRequested)
+        if (_smartfriendsSession.Ready)
         {
-            await Task.Delay(10, cancellationToken);
+            _mqttClient.MarkStateRevision(_smartfriendsSession.StateRevision);
+            Signal(fullSync: true);
         }
-
-        if (!string.IsNullOrWhiteSpace(_mqttConfig.DataPath))
+        else
         {
-            Directory.CreateDirectory(_mqttConfig.DataPath);
+            Signal(fullSync: false);
         }
+    }
 
-        if (cancellationToken.IsCancellationRequested) return;
+    private async Task RunCoordinatorAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await foreach (var _ in _signals.Reader.ReadAllAsync(cancellationToken))
+            {
+                var includeDiscovery = Interlocked.Exchange(ref _fullSyncRequested, 0) != 0;
+                if (!_mqttClient.IsConnected) continue;
 
-        await _mqttClient.SendDevices(_smartfriendsSession.DeviceMasters);
+                if (!_smartfriendsSession.Ready)
+                {
+                    Interlocked.Exchange(ref _bridgeOnline, 0);
+                    try
+                    {
+                        await _mqttClient.PublishAvailabilityAsync(online: false, cancellationToken);
+                    }
+                    catch (Exception exception) when (exception is not OperationCanceledException)
+                    {
+                        _logger.LogWarning(exception, "Failed to publish MQTT offline availability.");
+                    }
 
-        _smartfriendsSession.DeviceUpdated += DeviceUpdatedRelay;
+                    continue;
+                }
+
+                if (Volatile.Read(ref _bridgeOnline) == 0) includeDiscovery = true;
+                var revision = _smartfriendsSession.StateRevision;
+                _mqttClient.MarkStateRevision(revision);
+                try
+                {
+                    _logger.LogDebug("Synchronizing MQTT revision {Revision} with discovery {IncludeDiscovery}.", revision, includeDiscovery);
+                    var completed = await _mqttClient.SynchronizeAsync(
+                        _smartfriendsSession.GetDeviceMastersSnapshot(), revision, includeDiscovery, cancellationToken);
+                    if (!completed)
+                    {
+                        _logger.LogDebug("MQTT synchronization for revision {Revision} was superseded.", revision);
+                        if (includeDiscovery) Interlocked.Exchange(ref _fullSyncRequested, 1);
+                        Signal(fullSync: false);
+                        continue;
+                    }
+
+                    if (Volatile.Read(ref _bridgeOnline) == 0)
+                    {
+                        await _mqttClient.PublishAvailabilityAsync(online: true, cancellationToken);
+                        Interlocked.Exchange(ref _bridgeOnline, 1);
+                        _logger.LogDebug("Bridge availability published online after revision {Revision} synchronized.", revision);
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception exception)
+                {
+                    _logger.LogWarning(exception, "MQTT synchronization failed.");
+                    Interlocked.Exchange(ref _fullSyncRequested, 1);
+                    await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken);
+                    Signal(fullSync: false);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Expected during host shutdown.
+        }
+    }
+
+    private void SessionReadinessChanged(object? sender, bool ready)
+    {
+        if (ready)
+        {
+            _mqttClient.MarkStateRevision(_smartfriendsSession.StateRevision);
+            Signal(fullSync: true);
+        }
+        else
+        {
+            _mqttClient.MarkStateRevision(_smartfriendsSession.StateRevision);
+            Interlocked.Exchange(ref _bridgeOnline, 0);
+            Signal(fullSync: false);
+        }
+    }
+
+    private void SessionStateChanged(object? sender, SessionStateChangedEventArgs state)
+    {
+        _mqttClient.MarkStateRevision(state.Revision);
+        Signal(fullSync: state.TopologyChanged);
+    }
+
+    private void MqttConnectionStateChanged(object? sender, bool connected)
+    {
+        Interlocked.Exchange(ref _bridgeOnline, 0);
+        if (connected)
+        {
+            _mqttClient.MarkStateRevision(_smartfriendsSession.StateRevision);
+            Signal(fullSync: true);
+        }
+    }
+
+    private void HomeAssistantBirthReceived(object? sender, EventArgs args)
+    {
+        Signal(fullSync: true);
+    }
+
+    private void Signal(bool fullSync)
+    {
+        if (fullSync) Interlocked.Exchange(ref _fullSyncRequested, 1);
+        _signals.Writer.TryWrite(0);
     }
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
         if (!_mqttConfig.Enabled) return;
-        _logger.LogInformation("MQTT StopAsync method called.");
+        _logger.LogInformation("MQTT coordinator stopping.");
 
-        await _mqttClient.Close();
+        _smartfriendsSession.ReadinessChanged -= SessionReadinessChanged;
+        _smartfriendsSession.StateChanged -= SessionStateChanged;
+        _mqttClient.ConnectionStateChanged -= MqttConnectionStateChanged;
+        _mqttClient.HomeAssistantBirthReceived -= HomeAssistantBirthReceived;
+        _mqttClient.RelayAction = null;
+
+        _signals.Writer.TryComplete();
+        _stopping?.Cancel();
+        if (_coordinatorTask != null)
+        {
+            try { await _coordinatorTask.WaitAsync(cancellationToken); }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        }
+
+        await _mqttClient.Close(CancellationToken.None);
+        _stopping?.Dispose();
+        _stopping = null;
     }
 
-    private async Task ReplyActionRelay(int deviceId, string? kind, string payload)
+    private async Task<bool> ReplyActionRelay(int deviceId, string? kind, string payload)
     {
-        if (int.TryParse(payload, out var intValue))
+        if (!_smartfriendsSession.Ready) return false;
+
+        if (HsvValueConverter.TryParse(payload, out var hsvValue) && hsvValue != null)
         {
-            await _smartfriendsSession.SetDeviceValue(deviceId, kind, intValue);
-            return;
+            return await _smartfriendsSession.SetDeviceValue(deviceId, kind, hsvValue);
+        }
+        if (int.TryParse(payload, NumberStyles.Integer, CultureInfo.InvariantCulture, out var intValue))
+        {
+            return await _smartfriendsSession.SetDeviceValue(deviceId, kind, intValue);
         }
         if (bool.TryParse(payload, out var boolValue))
         {
-            await _smartfriendsSession.SetDeviceValue(deviceId, kind, boolValue);
-            return;
-        }
-        if (HsvValueConverter.TryParse(payload, out var hsvValue) && hsvValue != null)
-        {
-            await _smartfriendsSession.SetDeviceValue(deviceId, kind, hsvValue);
-            return;
+            return await _smartfriendsSession.SetDeviceValue(deviceId, kind, boolValue);
         }
 
-        await _smartfriendsSession.SetDeviceValue(deviceId, kind, payload);
+        return await _smartfriendsSession.SetDeviceValue(deviceId, kind, payload);
     }
 
-    private void DeviceUpdatedRelay(object? sender, DeviceValue value)
+    public async ValueTask DisposeAsync()
     {
-        var device = _smartfriendsSession.GetDevice(value.MasterDeviceId);
-        if (device != null)
-        {
-            _mqttClient.DeviceUpdated(device, value).GetAwaiter().GetResult();
-        }
+        if (_mqttConfig.Enabled) await StopAsync(CancellationToken.None);
     }
 }

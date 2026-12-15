@@ -1,4 +1,5 @@
 ﻿using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using SmartFriends.Api.Helpers;
 using SmartFriends.Api.JsonConvertes;
 
@@ -23,6 +24,19 @@ public class DeviceTypeProxy
         Min = typeInfo.Min;
         Precision = typeInfo.Precision;
         Step = typeInfo.Step;
+    }
+
+    private DeviceTypeProxy(DeviceTypeProxy source)
+    {
+        Id = source.Id;
+        Description = source.Description;
+        Commands = source.Commands == null ? null : new Dictionary<string, long>(source.Commands, StringComparer.OrdinalIgnoreCase);
+        _valueKeys = source._valueKeys == null ? null : new Dictionary<string, long>(source._valueKeys, StringComparer.OrdinalIgnoreCase);
+        Max = source.Max;
+        Min = source.Min;
+        Precision = source.Precision;
+        Step = source.Step;
+        CurrentValue = CloneValue(source.CurrentValue);
     }
 
     [JsonProperty("Id")]
@@ -64,5 +78,20 @@ public class DeviceTypeProxy
         }
 
         CurrentValue = value;
+    }
+
+    public DeviceTypeProxy Snapshot() => new(this);
+
+    private static FuzzyValue? CloneValue(FuzzyValue? value)
+    {
+        if (value?.Value is HsvValue hsv)
+        {
+            return new FuzzyValue(new HsvValue { H = hsv.H, S = hsv.S, V = hsv.V });
+        }
+
+        if (value?.Value is JToken token) return new FuzzyValue(token.DeepClone());
+        if (value?.Value is byte[] bytes) return new FuzzyValue(bytes.ToArray());
+
+        return value == null ? null : new FuzzyValue(value.Value);
     }
 }

@@ -8,8 +8,10 @@ public static class LoginHelper
 {
     public static string CalculateDigest(string password, SaltInfo info)
     {
-        var hashedPassword = GetHash(SHA256.Create(), password, info.Salt);
-        return GetHash(SHA1.Create(), hashedPassword, info.SessionSalt);
+        using var sha256 = SHA256.Create();
+        using var sha1 = SHA1.Create();
+        var hashedPassword = GetHash(sha256, password, info.Salt);
+        return GetHash(sha1, hashedPassword, info.SessionSalt);
     }
 
     private static string GetHash(HashAlgorithm algorithm, string password, string salt)

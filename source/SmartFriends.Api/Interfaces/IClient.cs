@@ -9,9 +9,10 @@ public interface IClient : IDisposable
     string? GatewayDevice { get; }
     event EventHandler<DeviceValue> DeviceUpdated;
     event EventHandler<Message> MessageReceived;
-    Task Close();
-    Task<bool> Open();
-    Task SendAndReceiveCommand<T>(CommandBase command, Action<T?> action, int timeout = 2500);
-    Task SendAndReceiveCommand<T>(CommandBase command, Func<T?, Task> action, int timeout = 2500);
-    Task SendCommand(CommandBase command);
+    event EventHandler<bool> ConnectionStateChanged;
+    Task Close(CancellationToken cancellationToken = default);
+    Task<bool> Open(CancellationToken cancellationToken = default);
+    Task SendAndReceiveCommand<T>(CommandBase command, Action<T?> action, int timeout = 2500, CancellationToken cancellationToken = default);
+    Task SendAndReceiveCommand<T>(CommandBase command, Func<T?, Task> action, int timeout = 2500, CancellationToken cancellationToken = default);
+    Task SendCommand(CommandBase command, CancellationToken cancellationToken = default);
 }

@@ -1,263 +1,537 @@
 ﻿using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using SmartFriends.Api.Helpers;
 using SmartFriends.Api.Interfaces;
 using SmartFriends.Api.Models;
 using SmartFriends.Api.Models.Commands;
+using System.Collections.Concurrent;
 
 namespace SmartFriends.Api;
 
-public class Session : IHostedService, IDisposable
+public sealed class Session : BackgroundService
 {
-    private long _lastUpdate;
-    private Thread? _refreshThread;
-    private CancellationTokenSource? _tokenSource;
+    private sealed record CachedDeviceValue(DeviceValue Value, long Revision);
+
+    private readonly object _stateLock = new();
+    private readonly SemaphoreSlim _refreshSemaphore = new(1, 1);
     private readonly IClient _client;
-    private readonly ILogger _logger;
+    private readonly ILogger<Session> _logger;
+    private readonly Configuration _configuration;
+    private readonly Dictionary<string, DeviceDefinition> _definitions = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<int, RoomInfo> _rooms = [];
+    private readonly Dictionary<int, DeviceInfo> _deviceInfos = [];
+    private readonly Dictionary<int, CachedDeviceValue> _deviceValues = [];
+    private readonly List<DeviceMaster> _deviceMasters = [];
+    private TaskCompletionSource _connectionLost = NewSignal();
+    private JToken? _raw;
+    private long _lastUpdate;
+    private long _stateRevision;
+    private int _ready;
 
-    private readonly List<DeviceDefinition> _definitions = new List<DeviceDefinition>();
-    private readonly List<RoomInfo> _rooms = new List<RoomInfo>();
+    public bool Ready => Volatile.Read(ref _ready) != 0;
+    public long StateRevision => Interlocked.Read(ref _stateRevision);
+    public IReadOnlyList<DeviceMaster> DeviceMasters => GetDeviceMastersSnapshot();
 
-    public bool Ready { get; private set; }
-    public readonly List<DeviceMaster> DeviceMasters = new List<DeviceMaster>();
-
-    public JToken? Raw { get; private set; }
+    public JToken? Raw
+    {
+        get
+        {
+            lock (_stateLock) return _raw?.DeepClone();
+        }
+    }
 
     public event EventHandler<DeviceValue>? DeviceUpdated;
+    public event EventHandler<bool>? ReadinessChanged;
+    public event EventHandler<SessionStateChangedEventArgs>? StateChanged;
 
     public Session(IOptions<Configuration> configuration, ILogger<Session> logger, IClient? client = null)
     {
+        _configuration = configuration.Value;
         _logger = logger;
-        _client = client ?? new Client(configuration.Value, logger);
+        _client = client ?? new Client(_configuration, logger);
         _client.DeviceUpdated += ClientDeviceUpdated;
-    }
-
-    public async Task<bool> Open()
-    {
-        try
-        {
-            var result = await _client.Open();
-            if (!result) return false;
-            _tokenSource?.Cancel();
-            _tokenSource = new CancellationTokenSource();
-
-            _refreshThread = new Thread(Keepalive);
-            _refreshThread.Start(_tokenSource.Token);
-            return true;
-        }
-        catch (Exception e)
-        {
-            _logger.LogError(e, "Failed to open connection");
-            return false;
-        }
+        _client.ConnectionStateChanged += ClientConnectionStateChanged;
     }
 
     public DeviceMaster? GetDevice(int id)
     {
-        return DeviceMasters.FirstOrDefault(x => x.Id == id);
+        lock (_stateLock)
+        {
+            return _deviceMasters.FirstOrDefault(x => x.Id == id)?.Snapshot();
+        }
     }
 
-    public async Task<bool> SetDeviceValue(int id, string? kind, bool value)
+    public IReadOnlyList<DeviceMaster> GetDeviceMastersSnapshot()
     {
-        var device = GetDevice(id);
-        if (device == null) return false;
+        lock (_stateLock)
+        {
+            return _deviceMasters.Select(x => x.Snapshot()).ToArray();
+        }
+    }
 
-        var command = device.GetDigitalCommand(kind, value);
+    public async Task<bool> Open(CancellationToken cancellationToken = default)
+    {
+        SetReady(false);
+        ResetForAuthoritativeRefresh();
+
+        if (!await _client.Open(cancellationToken)) return false;
+
+        try
+        {
+            await RefreshDevicesAsync(authoritative: true, cancellationToken);
+            if (!_client.Connected)
+            {
+                throw new IOException("The authenticated SmartFriends connection was lost before the initial refresh completed.");
+            }
+
+            SetReady(true);
+            return true;
+        }
+        catch
+        {
+            await _client.Close(CancellationToken.None);
+            ResetForAuthoritativeRefresh();
+            throw;
+        }
+    }
+
+    public async Task<bool> SetDeviceValue(int id, string? kind, bool value, CancellationToken cancellationToken = default)
+    {
+        return await SendDeviceCommand(id, device => device.GetDigitalCommand(kind, value), cancellationToken);
+    }
+
+    public async Task<bool> SetDeviceValue(int id, string? kind, int value, CancellationToken cancellationToken = default)
+    {
+        return await SendDeviceCommand(id, device => device.GetAnalogCommand(kind, value), cancellationToken);
+    }
+
+    public async Task<bool> SetDeviceValue(int id, string? kind, string value, CancellationToken cancellationToken = default)
+    {
+        return await SendDeviceCommand(id, device => device.GetKeywordCommand(kind, value), cancellationToken);
+    }
+
+    public async Task<bool> SetDeviceValue(int id, string? kind, HsvValue value, CancellationToken cancellationToken = default)
+    {
+        return await SendDeviceCommand(id, device => device.GetHsvCommand(kind, value), cancellationToken);
+    }
+
+    private async Task<bool> SendDeviceCommand(int id, Func<DeviceMaster, CommandBase?> getCommand, CancellationToken cancellationToken)
+    {
+        if (!Ready || !_client.Connected) return false;
+
+        CommandBase? command;
+        lock (_stateLock)
+        {
+            var device = _deviceMasters.FirstOrDefault(x => x.Id == id);
+            command = device == null ? null : getCommand(device);
+        }
+
         if (command == null) return false;
 
-        await _client.SendCommand(command);
-
-        device.UpdateValue(kind, command.Value);
-        return true;
+        try
+        {
+            await _client.SendCommand(command, cancellationToken);
+            return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(exception, "Failed to transmit a command for SmartFriends device {DeviceId}.", id);
+            return false;
+        }
     }
 
-    public async Task<bool> SetDeviceValue(int id, string? kind, int value)
+    public async Task<T?> SendAction<T>(int id, string kind, ObjectActionEnum action, CancellationToken cancellationToken = default)
     {
-        var device = GetDevice(id);
-        if (device == null) return false;
+        if (!Ready || !_client.Connected) return default;
 
-        var command = device.GetAnalogCommand(kind, value);
-        if (command == null) return false;
+        ObjectAction? command;
+        lock (_stateLock)
+        {
+            command = _deviceMasters.FirstOrDefault(x => x.Id == id)?.GetActionCommand(kind, action);
+        }
 
-        await _client.SendCommand(command);
-
-        device.UpdateValue(kind, command.Value);
-        return true;
-    }
-
-    public async Task<bool> SetDeviceValue(int id, string? kind, string value)
-    {
-        var device = GetDevice(id);
-        if (device == null) return false;
-
-        var command = device.GetKeywordCommand(kind, value);
-        if (command == null) return false;
-
-        await _client.SendCommand(command);
-
-        device.UpdateValue(kind, command.Value);
-
-        return true;
-    }
-
-    public async Task<bool> SetDeviceValue(int id, string? kind, HsvValue value)
-    {
-        var device = GetDevice(id);
-        if (device == null) return false;
-
-        var command = device.GetHsvCommand(kind, value);
-        if (command == null) return false;
-
-        await _client.SendCommand(command);
-
-        device.UpdateValue(kind, command.Value);
-
-        return true;
-    }
-
-    public async Task<T?> SendAction<T>(int id, string kind, ObjectActionEnum action)
-    {
-        var device = GetDevice(id);
-
-        var command = device?.GetActionCommand(kind, action);
         if (command == null) return default;
 
-        var resultTask = new TaskCompletionSource<T?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        await _client.SendAndReceiveCommand<T>(command, d =>
+        T? result = default;
+        try
         {
-            if (!resultTask.Task.IsCanceled)
+            await _client.SendAndReceiveCommand<T>(command, value => result = value,
+                timeout: Math.Clamp(_configuration.ResponseTimeoutMilliseconds, 1, 300_000), cancellationToken);
+            return result;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (TimeoutException exception)
+        {
+            _logger.LogWarning(exception, "Timed out waiting for action {Action} on device {DeviceId}.", action, id);
+            return default;
+        }
+    }
+
+    public Task RefreshDevices(CancellationToken cancellationToken = default) =>
+        RefreshDevicesAsync(authoritative: false, cancellationToken);
+
+    private async Task RefreshDevicesAsync(bool authoritative, CancellationToken cancellationToken)
+    {
+        await _refreshSemaphore.WaitAsync(cancellationToken);
+        try
+        {
+            if (!_client.Connected) throw new IOException("Cannot refresh devices without an authenticated SmartFriends session.");
+
+            var requestRevision = StateRevision;
+            Message? response = null;
+            await _client.SendAndReceiveCommand<Message>(new GetAllNewInfos(_lastUpdate), message => response = message,
+                timeout: _configuration.ResponseTimeoutMilliseconds, cancellationToken);
+
+            if (response == null) throw new IOException("SmartFriends returned an empty device refresh response.");
+            var timestamp = response.Response["currentTimestamp"]?.Value<long>()
+                ?? throw new IOException("SmartFriends omitted currentTimestamp from its refresh response.");
+
+            var definitions = response.Response["newCompatibilityConfiguration"]?
+                ["compatibleRadioStandards"]?.ToObject<CompatibleDevices[]>()?
+                .SelectMany(x => x.Definitions)
+                .Where(x => !string.IsNullOrWhiteSpace(x.DeviceDesignation) && x.DeviceType != null)
+                .ToArray() ?? [];
+            var rooms = response.Response["newRoomInfos"]?.ToObject<RoomInfo[]>()?
+                .Where(x => x.RoomName != "${Service}").ToArray() ?? [];
+            var deviceInfos = response.Response["newDeviceInfos"]?.ToObject<DeviceInfo[]>() ?? [];
+            var values = response.Response["newDeviceValues"]?.ToObject<DeviceValue[]>() ?? [];
+            var topologyChanged = authoritative;
+            var changedValues = new List<DeviceValue>();
+            long revision;
+
+            lock (_stateLock)
             {
-                resultTask.SetResult(d);
+                if (authoritative)
+                {
+                    _definitions.Clear();
+                    _rooms.Clear();
+                    _deviceInfos.Clear();
+                    foreach (var stale in _deviceValues.Where(x => x.Value.Revision <= requestRevision).Select(x => x.Key).ToArray())
+                    {
+                        _deviceValues.Remove(stale);
+                    }
+                }
+
+                foreach (var definition in definitions)
+                {
+                    if (definition.DeviceDesignation == null) continue;
+                    if (!_definitions.TryGetValue(definition.DeviceDesignation, out var current) || !DefinitionsEqual(current, definition))
+                    {
+                        topologyChanged = true;
+                        _definitions[definition.DeviceDesignation] = definition;
+                    }
+                }
+
+                foreach (var room in rooms)
+                {
+                    if (!_rooms.TryGetValue(room.RoomId, out var current)
+                        || current.RoomName != room.RoomName
+                        || current.RoomTimestamp != room.RoomTimestamp
+                        || current.IconName != room.IconName
+                        || current.Favorite != room.Favorite)
+                    {
+                        topologyChanged = true;
+                        _rooms[room.RoomId] = room;
+                    }
+                }
+
+                foreach (var deviceInfo in deviceInfos)
+                {
+                    if (!_deviceInfos.TryGetValue(deviceInfo.DeviceId, out var current)
+                        || current.DeviceDesignation != deviceInfo.DeviceDesignation
+                        || current.DeviceName != deviceInfo.DeviceName
+                        || current.MasterDeviceName != deviceInfo.MasterDeviceName
+                        || current.MasterDeviceId != deviceInfo.MasterDeviceId
+                        || current.RoomId != deviceInfo.RoomId
+                        || current.Manufacturer != deviceInfo.Manufacturer
+                        || current.ProductDesignation != deviceInfo.ProductDesignation
+                        || current.DeviceTypClient != deviceInfo.DeviceTypClient
+                        || current.DeviceTypServer != deviceInfo.DeviceTypServer
+                        || current.FirstLevel != deviceInfo.FirstLevel)
+                    {
+                        topologyChanged = true;
+                        _deviceInfos[deviceInfo.DeviceId] = deviceInfo;
+                    }
+                }
+
+                foreach (var deviceInfo in _deviceInfos.Values)
+                {
+                    deviceInfo.Definition = deviceInfo.DeviceDesignation != null
+                        && _definitions.TryGetValue(deviceInfo.DeviceDesignation, out var definition)
+                            ? definition
+                            : null;
+                }
+
+                _lastUpdate = timestamp;
+                _raw = response.Response.DeepClone();
+
+                foreach (var value in values)
+                {
+                    if (UpsertValueLocked(value, requestRevision)) changedValues.Add(CloneDeviceValue(value));
+                }
+
+                if (authoritative || topologyChanged)
+                {
+                    RebuildDeviceMastersLocked();
+                }
+                else
+                {
+                    ApplyCachedValuesLocked();
+                }
+
+                var stateChanged = topologyChanged || changedValues.Count != 0;
+                revision = stateChanged ? Interlocked.Increment(ref _stateRevision) : StateRevision;
             }
-        });
 
-        await Task.WhenAny(resultTask.Task, Task.Delay(30000));
-        if (resultTask.Task.IsCompletedSuccessfully) return resultTask.Task.Result;
+            foreach (var value in changedValues) RaiseDeviceUpdated(value);
+            if (topologyChanged || changedValues.Count != 0)
+            {
+                RaiseStateChanged(new SessionStateChangedEventArgs(revision, topologyChanged));
+            }
+        }
+        finally
+        {
+            _refreshSemaphore.Release();
+        }
+    }
 
-        resultTask.TrySetCanceled();
+    private void ResetForAuthoritativeRefresh()
+    {
+        lock (_stateLock)
+        {
+            _lastUpdate = 0;
+            _definitions.Clear();
+            _rooms.Clear();
+            _deviceInfos.Clear();
+            _deviceValues.Clear();
+            _deviceMasters.Clear();
+            _raw = null;
+            Interlocked.Increment(ref _stateRevision);
+        }
+    }
 
-        return default;
+    private static bool DefinitionsEqual(DeviceDefinition left, DeviceDefinition right)
+    {
+        return JToken.DeepEquals(JToken.FromObject(left), JToken.FromObject(right));
+    }
+
+    private void RebuildDeviceMastersLocked()
+    {
+        _deviceMasters.Clear();
+        var groups = _deviceInfos.Values
+            .GroupBy(x => x.MasterDeviceId == 0 ? x.DeviceId : x.MasterDeviceId)
+            .OrderBy(x => x.Key);
+
+        foreach (var group in groups)
+        {
+            var devices = group.OrderBy(x => x.DeviceId).ToArray();
+            var room = _rooms.Values.FirstOrDefault(x => devices.Any(y => y.RoomId == x.RoomId));
+            if (room == null) continue;
+
+            _deviceMasters.Add(new DeviceMaster(group.Key, room, devices)
+            {
+                GatewayDevice = _client.GatewayDevice
+            });
+        }
+
+        ApplyCachedValuesLocked();
+    }
+
+    private void ApplyCachedValuesLocked()
+    {
+        foreach (var cached in _deviceValues.Values)
+        {
+            var masterId = cached.Value.MasterDeviceId == 0 ? cached.Value.DeviceId : cached.Value.MasterDeviceId;
+            _deviceMasters.FirstOrDefault(x => x.Id == masterId)?.SetValues(CloneDeviceValue(cached.Value));
+        }
+    }
+
+    private bool UpsertValueLocked(DeviceValue value, long revision)
+    {
+        if (_deviceValues.TryGetValue(value.DeviceId, out var current) && current.Revision > revision) return false;
+        var changed = !_deviceValues.TryGetValue(value.DeviceId, out current) || !DeviceValuesEqual(current.Value, value);
+        _deviceValues[value.DeviceId] = new CachedDeviceValue(CloneDeviceValue(value), revision);
+        return changed;
     }
 
     private void ClientDeviceUpdated(object? sender, DeviceValue value)
     {
-        var masterId = value.MasterDeviceId == 0 ? value.DeviceId : value.MasterDeviceId;
-        var device = GetDevice(masterId);
-        if (device?.SetValues(value) ?? false)
+        long revision;
+        var clonedValue = CloneDeviceValue(value);
+        lock (_stateLock)
         {
-            DeviceUpdated?.Invoke(this, value);
+            if (_deviceValues.TryGetValue(clonedValue.DeviceId, out var current) && DeviceValuesEqual(current.Value, clonedValue)) return;
+            revision = Interlocked.Increment(ref _stateRevision);
+            UpsertValueLocked(clonedValue, revision);
+            var masterId = clonedValue.MasterDeviceId == 0 ? clonedValue.DeviceId : clonedValue.MasterDeviceId;
+            _deviceMasters.FirstOrDefault(x => x.Id == masterId)?.SetValues(clonedValue);
         }
+
+        RaiseDeviceUpdated(clonedValue);
+        RaiseStateChanged(new SessionStateChangedEventArgs(revision, TopologyChanged: false));
     }
 
-    public async Task RefreshDevices()
+    private static bool DeviceValuesEqual(DeviceValue left, DeviceValue right)
     {
-        Message? lastMessage = null;
+        var leftValue = left.Value.Value;
+        var rightValue = right.Value.Value;
+        if (leftValue is HsvValue leftHsv && rightValue is HsvValue rightHsv)
+        {
+            return leftHsv.H == rightHsv.H && leftHsv.S == rightHsv.S && leftHsv.V == rightHsv.V;
+        }
+
+        return Equals(leftValue, rightValue);
+    }
+
+    private static DeviceValue CloneDeviceValue(DeviceValue value)
+    {
+        var current = value.Value.Value;
+        var cloned = current switch
+        {
+            HsvValue hsv => new HsvValue { H = hsv.H, S = hsv.S, V = hsv.V },
+            JToken token => token.DeepClone(),
+            byte[] bytes => bytes.ToArray(),
+            _ => current
+        };
+        return new DeviceValue
+        {
+            Counter = value.Counter,
+            DeviceId = value.DeviceId,
+            MasterDeviceId = value.MasterDeviceId,
+            ValueTimestamp = value.ValueTimestamp,
+            Value = new FuzzyValue(cloned)
+        };
+    }
+
+    private async Task WaitForConnectionLossOrRefreshAsync(TaskCompletionSource connectionLost, CancellationToken cancellationToken)
+    {
+        var refreshDelay = Task.Delay(TimeSpan.FromSeconds(Math.Clamp(_configuration.RefreshIntervalSeconds, 1, 3_600)), cancellationToken);
+        var completed = await Task.WhenAny(refreshDelay, connectionLost.Task);
+        if (completed == connectionLost.Task)
+        {
+            throw new IOException("The authenticated SmartFriends connection was lost.");
+        }
+
+        await refreshDelay;
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        var attempt = 0;
         try
         {
-            await _client.SendAndReceiveCommand<Message>(new GetAllNewInfos(_lastUpdate), message =>
+            while (!stoppingToken.IsCancellationRequested)
             {
-                lastMessage = message;
-                _lastUpdate = message?.Response["currentTimestamp"]?.Value<long>() ?? throw new Exception("Server did not respond.");
-                if (!_definitions.Any())
-                {
-                    var definitions = message.Response["newCompatibilityConfiguration"]?["compatibleRadioStandards"]?.ToObject<CompatibleDevices[]>()?.SelectMany(x => x.Definitions);
-                    _definitions.AddRange(definitions?.Where(x => x.DeviceType != null) ?? Array.Empty<DeviceDefinition>());
-                }
-                _rooms.AddRange(message.Response["newRoomInfos"]?.ToObject<RoomInfo[]>()?.Where(x => x.RoomName != "${Service}") ?? Array.Empty<RoomInfo>());
-
-                if (message.Response["newDeviceInfos"]?.HasValues is true)
-                {
-                    Raw = message.Response;
-                }
-                var deviceInfo = message.Response["newDeviceInfos"]?.ToObject<DeviceInfo[]>() ?? Array.Empty<DeviceInfo>();
-                Parallel.ForEach(deviceInfo, x =>
-                {
-                    x.Definition = _definitions.FirstOrDefault(y => y.DeviceDesignation == x.DeviceDesignation);
-                });
-                foreach (var masterDevice in deviceInfo.GroupBy(x => x.MasterDeviceId == 0 ? x.DeviceId : x.MasterDeviceId))
-                {
-                    var masterId = masterDevice.Key;
-                    if (DeviceMasters.Any(x => x.Id == masterId)) continue;
-
-                    var devices = masterDevice.ToArray();
-                    var room = _rooms.FirstOrDefault(x => devices.Any(y => y.RoomId == x.RoomId));
-                    if (room == null) continue;
-
-                    var master = new DeviceMaster(masterId, room, devices)
-                    {
-                        GatewayDevice = _client.GatewayDevice
-                    };
-                    DeviceMasters.Add(master);
-                }
+                var connectionLost = NewSignal();
+                Interlocked.Exchange(ref _connectionLost, connectionLost);
                 try
                 {
-                    var values = message.Response["newDeviceValues"]?.ToObject<DeviceValue[]>() ?? Array.Empty<DeviceValue>();
-                    foreach (var value in values)
+                    if (!await Open(stoppingToken)) throw new IOException("SmartFriends connection or login failed.");
+                    attempt = 0;
+
+                    while (!stoppingToken.IsCancellationRequested)
                     {
-                        ClientDeviceUpdated(this, value);
+                        await WaitForConnectionLossOrRefreshAsync(connectionLost, stoppingToken);
+                        await RefreshDevicesAsync(authoritative: false, stoppingToken);
                     }
                 }
-                catch (Exception ex)
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
-                    _logger.LogError(ex, $"Failed to deserialize device value\n{JsonConvert.SerializeObject(message.Response["newDeviceValues"])}");
+                    break;
                 }
-                Ready = true;
-            }, 5000);
-        }
-        catch (Exception e)
-        {
-            _logger.LogError(e, $"Refresh failed\n{lastMessage}");
-        }
-    }
+                catch (Exception exception)
+                {
+                    _logger.LogWarning(exception, "SmartFriends session failed; reconnecting.");
+                }
+                finally
+                {
+                    Interlocked.CompareExchange(ref _connectionLost, NewSignal(), connectionLost);
+                    SetReady(false);
+                    await _client.Close(CancellationToken.None);
+                }
 
-    private void Keepalive(object? input)
-    {
-        try
-        {
-            if (input is not CancellationToken token) throw new Exception("Keepalive expected cancellation token");
-
-            while (!token.IsCancellationRequested)
-            {
-                RefreshDevices().Wait(token);
-                Task.Delay(5000, token).Wait(token);
+                if (!stoppingToken.IsCancellationRequested)
+                {
+                    var minimumSeconds = Math.Clamp(_configuration.ReconnectMinimumSeconds, 1, 3_600);
+                    var maximumSeconds = Math.Clamp(_configuration.ReconnectMaximumSeconds, minimumSeconds, 3_600);
+                    var minimum = TimeSpan.FromSeconds(minimumSeconds);
+                    var maximum = TimeSpan.FromSeconds(maximumSeconds);
+                    await Task.Delay(BackoffDelay.Get(attempt++, minimum, maximum), stoppingToken);
+                }
             }
         }
-        catch (OperationCanceledException)
+        finally
         {
-            //Eat the operation cancelled exceptions
+            SetReady(false);
+            await _client.Close(CancellationToken.None);
         }
     }
 
-    public void Dispose()
+    private void ClientConnectionStateChanged(object? sender, bool connected)
     {
-        _tokenSource?.Cancel();
+        if (connected) return;
+
+        Volatile.Read(ref _connectionLost).TrySetResult();
+        SetReady(false);
+    }
+
+    private void SetReady(bool ready)
+    {
+        var previous = Interlocked.Exchange(ref _ready, ready ? 1 : 0) != 0;
+        if (previous == ready) return;
+
+        // Readiness changes invalidate MQTT snapshots in flight even when device
+        // values themselves have not changed.
+        Interlocked.Increment(ref _stateRevision);
+
+        var handlers = ReadinessChanged;
+        if (handlers == null) return;
+        foreach (EventHandler<bool> handler in handlers.GetInvocationList())
+        {
+            try { handler(this, ready); }
+            catch (Exception exception) { _logger.LogError(exception, "Session readiness handler failed."); }
+        }
+    }
+
+    private void RaiseDeviceUpdated(DeviceValue value)
+    {
+        var handlers = DeviceUpdated;
+        if (handlers == null) return;
+        foreach (EventHandler<DeviceValue> handler in handlers.GetInvocationList())
+        {
+            try { handler(this, value); }
+            catch (Exception exception) { _logger.LogError(exception, "Session device update handler failed."); }
+        }
+    }
+
+    private void RaiseStateChanged(SessionStateChangedEventArgs args)
+    {
+        var handlers = StateChanged;
+        if (handlers == null) return;
+        foreach (EventHandler<SessionStateChangedEventArgs> handler in handlers.GetInvocationList())
+        {
+            try { handler(this, args); }
+            catch (Exception exception) { _logger.LogError(exception, "Session state handler failed."); }
+        }
+    }
+
+    private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public override void Dispose()
+    {
+        _client.DeviceUpdated -= ClientDeviceUpdated;
+        _client.ConnectionStateChanged -= ClientConnectionStateChanged;
+        _refreshSemaphore.Dispose();
         _client.Dispose();
-        GC.SuppressFinalize(this);
-    }
-
-    public async Task StartAsync(CancellationToken cancellationToken)
-    {
-        while (!await Open())
-        {
-            while (!Ready && !cancellationToken.IsCancellationRequested)
-            {
-                await Task.Delay(10, cancellationToken);
-            }
-
-            _logger.LogInformation($"===================Devices==================={Environment.NewLine}{DeviceMasters.Serialize()}");
-        }
-    }
-
-    public async Task StopAsync(CancellationToken cancellationToken)
-    {
-        if (_tokenSource != null)
-        {
-            await _tokenSource.CancelAsync();
-            _tokenSource.Dispose();
-        }
-        await _client.Close();
+        base.Dispose();
     }
 }

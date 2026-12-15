@@ -2,55 +2,86 @@
 using Microsoft.Extensions.Options;
 using MQTTnet;
 using MQTTnet.Formatter;
+using MQTTnet.Protocol;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Newtonsoft.Json.Serialization;
+using SmartFriends.Api.Helpers;
 using SmartFriends.Api.JsonConvertes;
 using SmartFriends.Api.Models;
 using SmartFriends.Mqtt.Models;
 using System.Globalization;
+using System.Buffers;
 using System.Text;
 
 namespace SmartFriends.Mqtt;
 
-public class MqttClient : IDisposable
+public sealed class MqttClient : IAsyncDisposable
 {
     public const string DeviceMapFile = "deviceMap.json";
+    public const string StateTopicManifestFile = "mqtt-state-topics.json";
 
     private static readonly JsonSerializerSettings SerializerSettings = new()
     {
         NullValueHandling = NullValueHandling.Ignore,
         ContractResolver = new CamelCasePropertyNamesContractResolver(),
-        Converters = new List<JsonConverter> { new FuzzyValueConverter() }
+        Converters = [new FuzzyValueConverter()]
     };
     private static readonly JsonSerializer Serializer = JsonSerializer.Create(SerializerSettings);
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private const string IdPrefix = "sf_";
 
-    private readonly ILogger _logger;
+    private readonly ILogger<MqttClient> _logger;
     private readonly MqttConfiguration _mqttConfig;
     private readonly TypeTemplateEngine _typeTemplateEngine;
-    private readonly MqttClientFactory _mqttFactory = null!;
-    private readonly DeviceMap[] _deviceMap = [];
-    private IMqttClient? _client;
-    private CancellationTokenSource? _tokenSource;
-    private Thread? _keepAliveThread;
+    private readonly MqttClientFactory _mqttFactory = new();
+    private readonly DeviceMap[] _deviceMap;
+    private readonly string? _stateTopicManifestPath;
+    private readonly SemaphoreSlim _publishSemaphore = new(1, 1);
+    private readonly SemaphoreSlim _closeSemaphore = new(1, 1);
+    private readonly object _lifecycleLock = new();
+    private readonly HashSet<string> _knownStateTopics = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _publishedDiscoveryPayloads = new(StringComparer.Ordinal);
 
-    public Func<int, string?, string, Task>? RelayAction { get; set; }
+    private IMqttClient? _client;
+    private CancellationTokenSource? _lifecycleCancellation;
+    private Task? _lifecycleTask;
+    private string _baseTopic;
+    private long _latestStateRevision;
+    private int _connected;
+    private int _disposed;
+
+    public Func<int, string?, string, Task<bool>>? RelayAction { get; set; }
+    public bool IsConnected => Volatile.Read(ref _connected) != 0;
+
+    public event EventHandler<bool>? ConnectionStateChanged;
+    public event EventHandler? HomeAssistantBirthReceived;
+    internal event EventHandler<Exception>? ConnectionAttemptFailed;
 
     public MqttClient(IOptions<MqttConfiguration> mqttConfig, ILogger<MqttClient> logger, TypeTemplateEngine templateEngine)
     {
         _logger = logger;
         _mqttConfig = mqttConfig.Value;
         _typeTemplateEngine = templateEngine;
-        if (!_mqttConfig.Enabled) return;
+        _baseTopic = _mqttConfig.BaseTopic.TrimEnd('/');
 
-        if (!string.IsNullOrWhiteSpace(_mqttConfig.DataPath))
+        if (!_mqttConfig.Enabled)
         {
-            Directory.CreateDirectory(_mqttConfig.DataPath);
+            _deviceMap = [];
+            _stateTopicManifestPath = null;
+            return;
         }
+
+        if (string.IsNullOrWhiteSpace(_baseTopic) || _baseTopic.Contains('#') || _baseTopic.Contains('+'))
+        {
+            throw new InvalidOperationException("Mqtt:BaseTopic must be a non-empty MQTT topic prefix without wildcards.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(_mqttConfig.DataPath)) Directory.CreateDirectory(_mqttConfig.DataPath);
         _deviceMap = LoadDeviceMap(Path.Combine(_mqttConfig.DataPath, DeviceMapFile));
-        _logger.LogInformation($"Loaded {_deviceMap.Length} devices to map.");
-        _mqttFactory = new MqttClientFactory();
+        _stateTopicManifestPath = Path.Combine(_mqttConfig.DataPath, StateTopicManifestFile);
+        _knownStateTopics.UnionWith(LoadStateTopicManifest(_stateTopicManifestPath));
+        _logger.LogInformation("Loaded {DeviceCount} devices to map.", _deviceMap.Length);
     }
 
     private DeviceMap[] LoadDeviceMap(string path)
@@ -59,80 +90,180 @@ public class MqttClient : IDisposable
         {
             try
             {
-                return JsonConvert.DeserializeObject<DeviceMap[]>(File.ReadAllText(path)) ?? [];
+                return (JsonConvert.DeserializeObject<DeviceMap[]>(File.ReadAllText(path)) ?? [])
+                    .Where(x => x != null && x.Id > 0 && !string.IsNullOrWhiteSpace(x.Type))
+                    .GroupBy(x => x.Id)
+                    .Select(x => x.First())
+                    .ToArray();
             }
-            catch (Exception ex)
+            catch (Exception exception)
             {
-                _logger.LogError(ex, $"Invalid deviceMap.json file. {ex.Message}");
-                return Array.Empty<DeviceMap>();
+                _logger.LogError(exception, "Invalid deviceMap.json file.");
+                return [];
             }
         }
+
         File.WriteAllText(path, $"[{Environment.NewLine}{Environment.NewLine}]");
-        return Array.Empty<DeviceMap>();
+        return [];
     }
 
-    public async Task<bool> Open()
+    public Task Start(CancellationToken cancellationToken = default)
     {
-        if (_client != null)
-        {
-            if (_client.IsConnected) return true;
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_mqttConfig.Enabled) return Task.CompletedTask;
 
-            _client.Dispose();
-            _client = null;
+        lock (_lifecycleLock)
+        {
+            if (_lifecycleTask != null) return Task.CompletedTask;
+            _lifecycleCancellation = new CancellationTokenSource();
+            _lifecycleTask = RunConnectionLoopAsync(_lifecycleCancellation.Token);
         }
 
-        if (_tokenSource != null)
-        {
-            await _tokenSource.CancelAsync();
-        }
-        _tokenSource = new CancellationTokenSource();
-
-        if (!await TryConnectAsync(_tokenSource.Token)) return false;
-
-        _keepAliveThread = new Thread(Keepalive);
-        _keepAliveThread.Start(_tokenSource.Token);
-
-        return true;
+        return Task.CompletedTask;
     }
 
-    private async Task<bool> TryConnectAsync(CancellationToken token)
+    private async Task RunConnectionLoopAsync(CancellationToken cancellationToken)
     {
+        var attempt = 0;
         try
         {
-            _client = _mqttFactory.CreateMqttClient();
-            _client.ConnectedAsync += ConnectedHandler;
-            _client.DisconnectedAsync += DisconnectedHandler;
-            _client.ApplicationMessageReceivedAsync += MessageReceived;
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                IMqttClient? client = null;
+                Func<MqttClientConnectedEventArgs, Task>? connectedHandler = null;
+                Func<MqttClientDisconnectedEventArgs, Task>? disconnectedHandler = null;
+                Func<MqttApplicationMessageReceivedEventArgs, Task>? messageHandler = null;
+                var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            await _client.ConnectAsync(ClientOptions().Build(), token);
+                try
+                {
+                    client = _mqttFactory.CreateMqttClient();
+                    var currentClient = client;
+                    connectedHandler = args =>
+                    {
+                        _logger.LogInformation("MQTT connected to {Server}:{Port} ({Reason}).", _mqttConfig.Server, _mqttConfig.Port, args.ConnectResult?.ResultCode);
+                        return Task.CompletedTask;
+                    };
+                    disconnectedHandler = args =>
+                    {
+                        _logger.LogInformation("MQTT disconnected ({Reason}).", args.Reason);
+                        disconnected.TrySetResult();
+                        return Task.CompletedTask;
+                    };
+                    messageHandler = args => HandleMessageAsync(currentClient, args);
 
-            var subscriptionOptions = _mqttFactory.CreateSubscribeOptionsBuilder()
-                .WithTopicFilter($"{_mqttConfig.BaseTopic}/#")
-                .WithTopicFilter("home-assistant/#")
-                .Build();
+                    client.ConnectedAsync += connectedHandler;
+                    client.DisconnectedAsync += disconnectedHandler;
+                    client.ApplicationMessageReceivedAsync += messageHandler;
+                    lock (_lifecycleLock) _client = client;
 
-            await _client.SubscribeAsync(subscriptionOptions, token);
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    timeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(_mqttConfig.ConnectionTimeoutSeconds, 1, 300)));
+                    await client.ConnectAsync(ClientOptions().Build(), timeout.Token);
+                    await SubscribeAsync(client, timeout.Token);
+                    if (!client.IsConnected) throw new IOException("MQTT disconnected before topic subscriptions completed.");
 
-            return true;
+                    // Finish any synchronization tied to the previous client before
+                    // invalidating its discovery cache and exposing the new connection.
+                    await _publishSemaphore.WaitAsync(timeout.Token);
+                    try
+                    {
+                        _publishedDiscoveryPayloads.Clear();
+                        SetConnected(true);
+                    }
+                    finally
+                    {
+                        _publishSemaphore.Release();
+                    }
+
+                    attempt = 0;
+                    await disconnected.Task.WaitAsync(cancellationToken);
+                    if (!cancellationToken.IsCancellationRequested)
+                    {
+                        throw new IOException("MQTT broker closed the connection.");
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception exception)
+                {
+                    _logger.LogWarning(exception, "MQTT connection attempt failed.");
+                    RaiseConnectionAttemptFailed(exception);
+                }
+                finally
+                {
+                    SetConnected(false);
+                    if (client != null)
+                    {
+                        if (connectedHandler != null) client.ConnectedAsync -= connectedHandler;
+                        if (disconnectedHandler != null) client.DisconnectedAsync -= disconnectedHandler;
+                        if (messageHandler != null) client.ApplicationMessageReceivedAsync -= messageHandler;
+
+                        if (client.IsConnected)
+                        {
+                            try
+                            {
+                                await client.DisconnectAsync(new MqttClientDisconnectOptions(), CancellationToken.None);
+                            }
+                            catch (Exception exception)
+                            {
+                                _logger.LogDebug(exception, "Failed to send MQTT DISCONNECT.");
+                            }
+                        }
+
+                        client.Dispose();
+                    }
+
+                    lock (_lifecycleLock)
+                    {
+                        if (ReferenceEquals(_client, client)) _client = null;
+                    }
+                }
+
+                if (!cancellationToken.IsCancellationRequested)
+                {
+                    var minimumSeconds = Math.Clamp(_mqttConfig.ReconnectMinimumSeconds, 1, 3_600);
+                    var maximumSeconds = Math.Clamp(_mqttConfig.ReconnectMaximumSeconds, minimumSeconds, 3_600);
+                    var minimum = TimeSpan.FromSeconds(minimumSeconds);
+                    var maximum = TimeSpan.FromSeconds(maximumSeconds);
+                    try
+                    {
+                        await Task.Delay(BackoffDelay.Get(attempt++, minimum, maximum), cancellationToken);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                }
+            }
         }
-        catch (Exception e)
+        finally
         {
-            _client?.Dispose();
-            _client = null;
-            _logger.LogError(e, $"Failed connection to mqtt{(_mqttConfig.UseSsl ? "s" : string.Empty)}://{_mqttConfig.Server}:{_mqttConfig.Port}");
-            return false;
+            SetConnected(false);
         }
     }
+
+    internal MqttClientOptions CreateClientOptions() => ClientOptions().Build();
 
     private MqttClientOptionsBuilder ClientOptions()
     {
-        var protocolVersion = !string.IsNullOrWhiteSpace(_mqttConfig.ProtocolVersion) && Enum.TryParse<MqttProtocolVersion>(_mqttConfig.ProtocolVersion, out var result) ? result : MqttProtocolVersion.V500;
+        var protocolVersion = !string.IsNullOrWhiteSpace(_mqttConfig.ProtocolVersion)
+            && Enum.TryParse<MqttProtocolVersion>(_mqttConfig.ProtocolVersion, ignoreCase: true, out var result)
+                ? result
+                : MqttProtocolVersion.V500;
 
         var options = new MqttClientOptionsBuilder()
-            .WithClientId(Guid.NewGuid().ToString())
+            .WithClientId($"smartfriends-bridge-{Guid.NewGuid():N}")
             .WithTcpServer(_mqttConfig.Server, _mqttConfig.Port)
             .WithKeepAlivePeriod(TimeSpan.FromSeconds(60))
             .WithProtocolVersion(protocolVersion)
+            .WithWillTopic($"{_baseTopic}/bridge/state")
+            .WithWillPayload("offline")
+            .WithWillRetain(true)
+            .WithWillQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
             .WithTlsOptions(x =>
             {
                 x.UseTls(_mqttConfig.UseSsl)
@@ -140,202 +271,493 @@ public class MqttClient : IDisposable
                     .WithIgnoreCertificateRevocationErrors()
                     .WithAllowUntrustedCertificates();
             });
-        if (!string.IsNullOrEmpty(_mqttConfig.User))
-        {
-            options = options.WithCredentials(_mqttConfig.User, _mqttConfig.Password);
-        }
+
+        if (!string.IsNullOrEmpty(_mqttConfig.User)) options = options.WithCredentials(_mqttConfig.User, _mqttConfig.Password);
         return options;
     }
 
-    public async Task Close()
+    private async Task SubscribeAsync(IMqttClient client, CancellationToken cancellationToken)
     {
-        _tokenSource?.Cancel();
-        if (_client == null || !_client.IsConnected) return;
+        var protocolVersion = !string.IsNullOrWhiteSpace(_mqttConfig.ProtocolVersion)
+            && Enum.TryParse<MqttProtocolVersion>(_mqttConfig.ProtocolVersion, ignoreCase: true, out var result)
+                ? result
+                : MqttProtocolVersion.V500;
+        var commandRoot = new MqttTopicFilterBuilder()
+            .WithTopic($"{_baseTopic}/+/set")
+            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce);
+        var commandSubdevice = new MqttTopicFilterBuilder()
+            .WithTopic($"{_baseTopic}/+/+/set")
+            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce);
+        var birth = new MqttTopicFilterBuilder()
+            .WithTopic("homeassistant/status")
+            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce);
+
+        if (protocolVersion == MqttProtocolVersion.V500)
+        {
+            commandRoot.WithRetainAsPublished();
+            commandSubdevice.WithRetainAsPublished();
+            birth.WithRetainAsPublished();
+        }
+
+        var options = _mqttFactory.CreateSubscribeOptionsBuilder()
+            .WithTopicFilter(commandRoot.Build())
+            .WithTopicFilter(commandSubdevice.Build())
+            .WithTopicFilter(birth.Build())
+            .Build();
+        await client.SubscribeAsync(options, cancellationToken);
+    }
+
+    public void MarkStateRevision(long revision)
+    {
+        while (true)
+        {
+            var current = Interlocked.Read(ref _latestStateRevision);
+            if (revision <= current || Interlocked.CompareExchange(ref _latestStateRevision, revision, current) == current) return;
+        }
+    }
+
+    public async Task<bool> SynchronizeAsync(
+        IEnumerable<DeviceMaster> deviceMasters,
+        long revision,
+        bool includeDiscovery,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(deviceMasters);
+        await _publishSemaphore.WaitAsync(cancellationToken);
         try
         {
-            await UpdateStatus(false);
-            await _client.DisconnectAsync(new MqttClientDisconnectOptions(), CancellationToken.None);
-        }
-        catch (Exception e)
-        {
-            _logger.LogError(e, "Exception while closing connection");
+            if (!IsCurrentRevision(revision)) return false;
+
+            var previousStateTopics = _knownStateTopics.ToHashSet(StringComparer.Ordinal);
+            var masters = deviceMasters.GroupBy(x => x.Id).ToDictionary(x => x.Key, x => x.First());
+            _logger.LogDebug("Synchronizing MQTT state revision {Revision} for {MasterCount} device masters.", revision, masters.Count);
+            var currentStateTopics = new HashSet<string>(StringComparer.Ordinal);
+            var mappedIds = new HashSet<int>();
+
+            foreach (var device in masters.Values.OrderBy(x => x.Id))
+            {
+                if (!IsCurrentRevision(revision)) return false;
+                var map = _deviceMap.FirstOrDefault(x => x.Id == device.Id);
+                if (map == null) continue;
+
+                mappedIds.Add(map.Id);
+                var deviceId = $"{IdPrefix}{device.Id}";
+                var registration = CreateRegistration(device, map, deviceId);
+                var discoveryTopic = GetDiscoveryTopic(map, deviceId);
+                var discoveryPayload = registration.ToString(Formatting.None);
+                if (includeDiscovery && (!_publishedDiscoveryPayloads.TryGetValue(discoveryTopic, out var priorPayload)
+                    || !string.Equals(priorPayload, discoveryPayload, StringComparison.Ordinal)))
+                {
+                    if (!await PublishAsync(discoveryTopic, Encoding.UTF8.GetBytes(discoveryPayload), "application/json", retain: true, revision, cancellationToken)) return false;
+                    _publishedDiscoveryPayloads[discoveryTopic] = discoveryPayload;
+                }
+
+                var attributesTopic = registration.Value<string>("json_attributes_topic")
+                    ?? $"{_baseTopic}/{deviceId}";
+                if (!await PublishAsync(attributesTopic, MakePayload(device), "application/json", retain: true, revision, cancellationToken)) return false;
+
+                var stateTopic = registration.Value<string>("state_topic")
+                    ?? $"{_baseTopic}/{deviceId}/state";
+                currentStateTopics.Add(stateTopic);
+                if (!await PublishStateAsync(stateTopic, device.State, revision, cancellationToken)) return false;
+
+                foreach (var subdevice in device.Devices.OrderBy(x => x.Key, StringComparer.Ordinal))
+                {
+                    var subdeviceTopic = $"{_baseTopic}/{deviceId}/{subdevice.Key}";
+                    currentStateTopics.Add(subdeviceTopic);
+                    if (!await PublishStateAsync(subdeviceTopic, subdevice.Value.CurrentValue, revision, cancellationToken)) return false;
+                }
+            }
+
+            if (includeDiscovery)
+            {
+                foreach (var map in _deviceMap.Where(x => !mappedIds.Contains(x.Id)))
+                {
+                    var deviceId = $"{IdPrefix}{map.Id}";
+                    var discoveryTopic = GetDiscoveryTopic(map, deviceId);
+                    if (!await PublishAsync(discoveryTopic, [], "application/json", retain: true, revision, cancellationToken)) return false;
+                    _publishedDiscoveryPayloads.Remove(discoveryTopic);
+                    if (!await PublishAsync($"{_baseTopic}/{deviceId}", [], "application/json", retain: true, revision, cancellationToken)) return false;
+                    var stateTopic = $"{_baseTopic}/{deviceId}/state";
+                    currentStateTopics.Add(stateTopic);
+                    if (!await PublishAsync(stateTopic, [], "text/plain", retain: true, revision, cancellationToken)) return false;
+                }
+
+                foreach (var staleTopic in _knownStateTopics.Except(currentStateTopics).ToArray())
+                {
+                    if (!await PublishAsync(staleTopic, [], "text/plain", retain: true, revision, cancellationToken)) return false;
+                }
+
+                _knownStateTopics.Clear();
+            }
+
+            _knownStateTopics.UnionWith(currentStateTopics);
+            if (!previousStateTopics.SetEquals(_knownStateTopics)) SaveStateTopicManifest();
+            return IsCurrentRevision(revision);
         }
         finally
         {
-            _client?.Dispose();
-            _client = null;
+            _publishSemaphore.Release();
         }
     }
 
-    public async Task SendDevices(IEnumerable<DeviceMaster> deviceMasters)
+    private string[] LoadStateTopicManifest(string path)
     {
-        foreach (var device in deviceMasters)
-        {
-            var map = _deviceMap.FirstOrDefault(x => x.Id == device.Id);
-            if (map == null) continue;
+        if (!File.Exists(path)) return [];
 
-            var name = $"{device.Room} {device.Name}".Trim();
-            var deviceId = $"{IdPrefix}{device.Id}";
-
-            _logger.LogInformation($"Sending device information for {deviceId} '{name}'");
-
-            var payload = JObject.FromObject(new DeviceRegistration
-            {
-                CommandTopic = $"{_mqttConfig.BaseTopic}/{deviceId}/set",
-                JsonAttributesTopic = $"{_mqttConfig.BaseTopic}/{deviceId}",
-                StateTopic = $"{_mqttConfig.BaseTopic}/{deviceId}/state",
-                Availability = new Availability
-                {
-                    Topic = $"{_mqttConfig.BaseTopic}/bridge/state"
-                },
-                Device = new Device
-                {
-                    Identifiers = [deviceId],
-                    Manufacturer = device.Manufacturer,
-                    Model = device.Model ?? device.Kind,
-                    Name = name,
-                    ViaDevice = device.GatewayDevice
-                },
-                DeviceClass = map.Class,
-                UniqueId = $"{deviceId}_{map.Type}_{_mqttConfig.BaseTopic}"
-            }, Serializer);
-
-            _typeTemplateEngine.Merge(payload, map, deviceId);
-
-            await _client!.PublishAsync(
-                new MqttApplicationMessage
-                {
-                    Topic = $"homeassistant/{map.Type}/{deviceId}/{map.Class ?? map.Type}/config",
-                    ContentType = "application/json",
-                    Retain = true,
-                    PayloadSegment = Encoding.UTF8.GetBytes(payload.ToString())
-                });
-            await _client.PublishAsync(
-                new MqttApplicationMessage
-                {
-                    Topic = $"{_mqttConfig.BaseTopic}/{deviceId}",
-                    ContentType = "application/json",
-                    Retain = true,
-                    PayloadSegment = MakePayload(device)
-                }
-            );
-        }
-
-        await UpdateStatus(true);
-    }
-
-    public async Task DeviceUpdated(DeviceMaster deviceInfo, DeviceValue value)
-    {
-        var device = _deviceMap.FirstOrDefault(x => x.Id == value.MasterDeviceId);
-        if (device == null) return;
-
-        _logger.LogInformation($"Device update {IdPrefix}{device.Id}");
-
-        await _client!.PublishAsync(new MqttApplicationMessage
-        {
-            Topic = $"{_mqttConfig.BaseTopic}/{IdPrefix}{device.Id}/state",
-            ContentType = "text/plain",
-            Retain = true,
-            PayloadSegment = MakePayload(deviceInfo.State)
-        });
-        foreach (var message in deviceInfo.Devices.Where(x => x.Value.CurrentValue != null).Select(x => new MqttApplicationMessage
-        {
-            Topic = $"{_mqttConfig.BaseTopic}/{IdPrefix}{device.Id}/{x.Key}",
-            ContentType = "text/plain",
-            Retain = true,
-            PayloadSegment = MakePayload(x.Value.CurrentValue)
-        }))
-        {
-            await _client.PublishAsync(message);
-        }
-    }
-
-    private Task ConnectedHandler(MqttClientConnectedEventArgs e)
-    {
-        _logger.LogInformation($"Client Connected to mqtt{(_mqttConfig.UseSsl ? "s" : string.Empty)}://{_mqttConfig.Server}:{_mqttConfig.Port}");
-        return Task.CompletedTask;
-    }
-
-    private Task DisconnectedHandler(MqttClientDisconnectedEventArgs e)
-    {
-        _logger.LogInformation($"Client Disconnected {e.Reason}");
-        return Task.CompletedTask;
-    }
-
-    private async Task MessageReceived(MqttApplicationMessageReceivedEventArgs e)
-    {
-        if (!e.ApplicationMessage.Topic.StartsWith($"{_mqttConfig.BaseTopic}/{IdPrefix}")) return;
-
-        var topicParts = e.ApplicationMessage.Topic.Split("/");
-        if (topicParts.Length < 3 || !topicParts.Last().Equals("set", StringComparison.InvariantCultureIgnoreCase)) return;
-
-        var payload = !e.ApplicationMessage.Payload.IsEmpty ? Encoding.UTF8.GetString(e.ApplicationMessage.Payload) : string.Empty;
-
-        _logger.LogInformation($"Received '{e.ApplicationMessage.Topic}': {payload}");
-
-        if (!int.TryParse(topicParts[1].Substring(3), out var deviceId)) return;
-
-        var kind = topicParts.Length > 3 ? topicParts[2] : null;
-
-        if (RelayAction != null)
-        {
-            await RelayAction.Invoke(deviceId, kind, payload);
-        }
-    }
-
-    private async Task UpdateStatus(bool online)
-    {
-        await _client!.PublishAsync(new MqttApplicationMessage
-        {
-            Topic = $"{_mqttConfig.BaseTopic}/bridge/state",
-            Retain = true,
-            PayloadSegment = Encoding.UTF8.GetBytes(online ? "online" : "offline")
-        });
-    }
-
-    private void Keepalive(object? input)
-    {
         try
         {
-            if (input is not CancellationToken token) throw new Exception("Thread sent null cancellation token");
-
-            while (!token.IsCancellationRequested)
-            {
-                if (_client?.IsConnected ?? false)
-                {
-                    UpdateStatus(true).GetAwaiter().GetResult();
-
-                    //3 minutes
-                    Task.Delay(180000, token).Wait(token);
-                }
-                else
-                {
-                    //Mimic the managed client's auto reconnect delay
-                    Task.Delay(5000, token).Wait(token);
-                    if (!token.IsCancellationRequested)
-                    {
-                        TryConnectAsync(token).GetAwaiter().GetResult();
-                    }
-                }
-            }
+            return (JsonConvert.DeserializeObject<string[]>(File.ReadAllText(path)) ?? [])
+                .Where(topic => !string.IsNullOrWhiteSpace(topic)
+                    && topic.StartsWith($"{_baseTopic}/", StringComparison.Ordinal)
+                    && !topic.Contains('#')
+                    && !topic.Contains('+')
+                    && !string.Equals(topic, $"{_baseTopic}/bridge/state", StringComparison.Ordinal))
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
         }
-        catch (OperationCanceledException)
+        catch (Exception exception) when (exception is IOException or JsonException or UnauthorizedAccessException)
         {
-            //Eat the operation cancelled exceptions
+            _logger.LogWarning(exception, "Unable to read the MQTT state topic manifest; stale topic cleanup starts empty.");
+            return [];
         }
     }
 
-    private byte[] MakePayload(object? input)
+    private void SaveStateTopicManifest()
     {
-        if (input is FuzzyValue fuzzy && !fuzzy.ShouldSerialize)
+        if (_stateTopicManifestPath == null) return;
+
+        var temporaryPath = $"{_stateTopicManifestPath}.{Guid.NewGuid():N}.tmp";
+        try
         {
-            return Encoding.UTF8.GetBytes(string.Format(CultureInfo.InvariantCulture, "{0}", fuzzy.Value));
+            File.WriteAllText(temporaryPath, JsonConvert.SerializeObject(_knownStateTopics.Order(StringComparer.Ordinal), Formatting.Indented));
+            File.Move(temporaryPath, _stateTopicManifestPath, overwrite: true);
         }
+        finally
+        {
+            if (File.Exists(temporaryPath)) File.Delete(temporaryPath);
+        }
+    }
+
+    private JObject CreateRegistration(DeviceMaster device, DeviceMap map, string deviceId)
+    {
+        var name = $"{device.Room} {device.Name}".Trim();
+        var payload = JObject.FromObject(new DeviceRegistration
+        {
+            CommandTopic = $"{_baseTopic}/{deviceId}/set",
+            JsonAttributesTopic = $"{_baseTopic}/{deviceId}",
+            StateTopic = $"{_baseTopic}/{deviceId}/state",
+            Availability = new Availability { Topic = $"{_baseTopic}/bridge/state" },
+            Device = new Device
+            {
+                Identifiers = [deviceId],
+                Manufacturer = device.Manufacturer,
+                Model = device.Model ?? device.Kind,
+                Name = name,
+                ViaDevice = device.GatewayDevice
+            },
+            DeviceClass = map.Class,
+            UniqueId = $"{deviceId}_{map.Type}_{_mqttConfig.BaseTopic}"
+        }, Serializer);
+
+        _typeTemplateEngine.Merge(payload, map, deviceId);
+        return payload;
+    }
+
+    private string GetDiscoveryTopic(DeviceMap map, string deviceId) =>
+        $"homeassistant/{map.Type}/{deviceId}/{map.Class ?? map.Type}/config";
+
+    private async Task<bool> PublishStateAsync(string topic, FuzzyValue? value, long revision, CancellationToken cancellationToken)
+    {
+        _logger.LogDebug("Publishing mapped state to {Topic}: {Value}", topic, value?.Value);
+        var payload = value?.Value == null ? [] : MakePayload(value);
+        return await PublishAsync(topic, payload, "text/plain", retain: true, revision, cancellationToken);
+    }
+
+    private async Task<bool> PublishAsync(
+        string topic,
+        byte[] payload,
+        string contentType,
+        bool retain,
+        long revision,
+        CancellationToken cancellationToken)
+    {
+        if (!IsCurrentRevision(revision)) return false;
+        var client = GetConnectedClient();
+        var message = new MqttApplicationMessage
+        {
+            Topic = topic,
+            ContentType = contentType,
+            Retain = retain,
+            QualityOfServiceLevel = MqttQualityOfServiceLevel.AtLeastOnce,
+            PayloadSegment = payload
+        };
+
+        try
+        {
+            await client.PublishAsync(message, cancellationToken);
+            return IsCurrentRevision(revision);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            _logger.LogWarning(exception, "Failed to publish MQTT topic {Topic}.", topic);
+            throw;
+        }
+    }
+
+    public async Task PublishAvailabilityAsync(bool online, CancellationToken cancellationToken = default)
+    {
+        if (!_mqttConfig.Enabled) return;
+        if (!IsConnected)
+        {
+            if (online) throw new IOException("Cannot publish online availability while MQTT is disconnected.");
+            return;
+        }
+
+        await _publishSemaphore.WaitAsync(cancellationToken);
+        try
+        {
+            var client = GetConnectedClient();
+            await client.PublishAsync(new MqttApplicationMessage
+            {
+                Topic = $"{_baseTopic}/bridge/state",
+                Retain = true,
+                QualityOfServiceLevel = MqttQualityOfServiceLevel.AtLeastOnce,
+                PayloadSegment = Encoding.UTF8.GetBytes(online ? "online" : "offline")
+            }, cancellationToken);
+        }
+        finally
+        {
+            _publishSemaphore.Release();
+        }
+    }
+
+    private async Task HandleMessageAsync(IMqttClient source, MqttApplicationMessageReceivedEventArgs args)
+    {
+        if (!ReferenceEquals(source, Volatile.Read(ref _client))) return;
+        var topic = args.ApplicationMessage.Topic;
+
+        if (string.Equals(topic, "homeassistant/status", StringComparison.Ordinal))
+        {
+            if (string.Equals(Encoding.UTF8.GetString(args.ApplicationMessage.Payload.ToArray()), "online", StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.LogInformation("Home Assistant published its online birth message.");
+                RaiseHomeAssistantBirth();
+            }
+            return;
+        }
+
+        if (args.ApplicationMessage.Retain)
+        {
+            _logger.LogWarning("Rejected retained MQTT actuator command on {Topic}.", topic);
+            return;
+        }
+
+        if (!TryParseCommandTopic(topic, out var deviceId, out var kind))
+        {
+            _logger.LogWarning("Rejected malformed MQTT actuator topic {Topic}.", topic);
+            return;
+        }
+
+        byte[] payloadBytes = args.ApplicationMessage.Payload.ToArray();
+        if (payloadBytes.Length == 0 || payloadBytes.Length > 1024)
+        {
+            _logger.LogWarning("Rejected an empty or oversized MQTT command on {Topic}.", topic);
+            return;
+        }
+
+        string payload;
+        try
+        {
+            payload = StrictUtf8.GetString(payloadBytes);
+        }
+        catch (DecoderFallbackException)
+        {
+            _logger.LogWarning("Rejected a non-UTF8 MQTT command on {Topic}.", topic);
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(payload))
+        {
+            _logger.LogWarning("Rejected a blank MQTT command on {Topic}.", topic);
+            return;
+        }
+
+        var relay = RelayAction;
+        if (relay == null)
+        {
+            _logger.LogWarning("Rejected MQTT command because no SmartFriends command handler is available.");
+            return;
+        }
+
+        try
+        {
+            if (!await relay(deviceId, kind, payload))
+            {
+                _logger.LogWarning("SmartFriends rejected MQTT command on {Topic}.", topic);
+            }
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(exception, "SmartFriends command failed for MQTT topic {Topic}.", topic);
+        }
+    }
+
+    private bool TryParseCommandTopic(string topic, out int deviceId, out string? kind)
+    {
+        deviceId = 0;
+        kind = null;
+        var prefix = $"{_baseTopic}/";
+        if (!topic.StartsWith(prefix, StringComparison.Ordinal)) return false;
+
+        var parts = topic[prefix.Length..].Split('/');
+        if (parts.Length is not (2 or 3) || !string.Equals(parts[^1], "set", StringComparison.OrdinalIgnoreCase)) return false;
+        if (!parts[0].StartsWith(IdPrefix, StringComparison.OrdinalIgnoreCase)
+            || !int.TryParse(parts[0][IdPrefix.Length..], NumberStyles.None, CultureInfo.InvariantCulture, out deviceId)
+            || deviceId <= 0)
+        {
+            return false;
+        }
+
+        if (parts.Length == 3)
+        {
+            if (string.IsNullOrWhiteSpace(parts[1]) || parts[1].Contains('+') || parts[1].Contains('#')) return false;
+            kind = parts[1];
+        }
+
+        return true;
+    }
+
+    private void SetConnected(bool connected)
+    {
+        var previous = Interlocked.Exchange(ref _connected, connected ? 1 : 0) != 0;
+        if (previous == connected) return;
+
+        var handlers = ConnectionStateChanged;
+        if (handlers == null) return;
+        foreach (EventHandler<bool> handler in handlers.GetInvocationList())
+        {
+            try { handler(this, connected); }
+            catch (Exception exception) { _logger.LogError(exception, "MQTT connection state handler failed."); }
+        }
+    }
+
+    private void RaiseHomeAssistantBirth()
+    {
+        var handlers = HomeAssistantBirthReceived;
+        if (handlers == null) return;
+        foreach (EventHandler handler in handlers.GetInvocationList())
+        {
+            try { handler(this, EventArgs.Empty); }
+            catch (Exception exception) { _logger.LogError(exception, "Home Assistant birth message handler failed."); }
+        }
+    }
+
+    private void RaiseConnectionAttemptFailed(Exception exception)
+    {
+        var handlers = ConnectionAttemptFailed;
+        if (handlers == null) return;
+        foreach (EventHandler<Exception> handler in handlers.GetInvocationList())
+        {
+            try { handler(this, exception); }
+            catch (Exception handlerException) { _logger.LogError(handlerException, "MQTT connection attempt failure handler failed."); }
+        }
+    }
+
+    private bool IsCurrentRevision(long revision) =>
+        IsConnected && revision >= Interlocked.Read(ref _latestStateRevision);
+
+    private IMqttClient GetConnectedClient()
+    {
+        lock (_lifecycleLock)
+        {
+            if (_client?.IsConnected != true || !IsConnected) throw new IOException("MQTT broker is not connected.");
+            return _client;
+        }
+    }
+
+    private static byte[] MakePayload(object? input)
+    {
+        if (input is FuzzyValue fuzzy)
+        {
+            if (fuzzy.Value == null) return [];
+            if (!fuzzy.ShouldSerialize)
+            {
+                return Encoding.UTF8.GetBytes(string.Format(CultureInfo.InvariantCulture, "{0}", fuzzy.Value));
+            }
+        }
+
         return Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(input, SerializerSettings));
     }
 
-    public void Dispose()
+    public async Task Close(CancellationToken cancellationToken = default)
     {
-        Close().GetAwaiter().GetResult();
+        await _closeSemaphore.WaitAsync(cancellationToken);
+        try
+        {
+            if (IsConnected)
+            {
+                using var publishTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                publishTimeout.CancelAfter(TimeSpan.FromSeconds(2));
+                try { await PublishAvailabilityAsync(false, publishTimeout.Token); }
+                catch (Exception exception)
+                {
+                    _logger.LogWarning(exception, "Failed to publish graceful MQTT offline availability.");
+                }
+            }
+
+            Task? lifecycleTask;
+            CancellationTokenSource? lifecycleCancellation;
+            lock (_lifecycleLock)
+            {
+                lifecycleTask = _lifecycleTask;
+                lifecycleCancellation = _lifecycleCancellation;
+            }
+
+            lifecycleCancellation?.Cancel();
+            if (lifecycleTask != null)
+            {
+                try { await lifecycleTask.WaitAsync(TimeSpan.FromSeconds(10)); }
+                catch (OperationCanceledException) when (lifecycleCancellation?.IsCancellationRequested == true) { }
+                catch (TimeoutException)
+                {
+                    _logger.LogWarning("MQTT connection worker did not stop within the shutdown timeout.");
+                }
+                catch (Exception exception)
+                {
+                    _logger.LogWarning(exception, "MQTT connection worker stopped with an error.");
+                }
+            }
+
+            if (lifecycleTask == null || lifecycleTask.IsCompleted)
+            {
+                lock (_lifecycleLock)
+                {
+                    if (ReferenceEquals(_lifecycleTask, lifecycleTask))
+                    {
+                        _lifecycleTask = null;
+                        _lifecycleCancellation = null;
+                    }
+                }
+
+                lifecycleCancellation?.Dispose();
+            }
+        }
+        finally
+        {
+            _closeSemaphore.Release();
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        await Close();
+        lock (_lifecycleLock)
+        {
+            if (_lifecycleTask == null) _publishSemaphore.Dispose();
+        }
+        _closeSemaphore.Dispose();
+        GC.SuppressFinalize(this);
     }
 }

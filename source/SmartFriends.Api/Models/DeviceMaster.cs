@@ -50,6 +50,8 @@ public class DeviceMaster
                      .GroupBy(x => x.Definition!.DeviceType!.Kind))
         {
             var kind = device.Key;
+            if (string.IsNullOrWhiteSpace(kind)) continue;
+
             var deviceArray = device.OrderBy(x => x.DeviceId).ToArray();
             if (deviceArray.Length == 1)
             {
@@ -68,6 +70,76 @@ public class DeviceMaster
         _defaultDevice = devices.FirstOrDefault(x =>
             !string.IsNullOrEmpty(x.Definition?.DeviceType?.Kind) &&
             x.Definition.DeviceType.SwitchingValues != null) ?? devices.First();
+    }
+
+    private DeviceMaster(DeviceMaster source)
+    {
+        Id = source.Id;
+        _room = source._room == null ? null : CloneRoom(source._room);
+        _defaultDevice = CloneDeviceInfo(source._defaultDevice);
+        GatewayDevice = source.GatewayDevice;
+        Devices = source.Devices.ToDictionary(x => x.Key, x => x.Value.Snapshot(), StringComparer.OrdinalIgnoreCase);
+    }
+
+    public DeviceMaster Snapshot() => new(this);
+
+    private static RoomInfo CloneRoom(RoomInfo room) => new()
+    {
+        Favorite = room.Favorite,
+        IconName = room.IconName,
+        RoomId = room.RoomId,
+        RoomName = room.RoomName,
+        RoomTimestamp = room.RoomTimestamp
+    };
+
+    private static DeviceInfo CloneDeviceInfo(DeviceInfo device) => new()
+    {
+        DeviceId = device.DeviceId,
+        DeviceName = device.DeviceName,
+        MasterDeviceId = device.MasterDeviceId,
+        MasterDeviceName = device.MasterDeviceName,
+        DeviceDesignation = device.DeviceDesignation,
+        DeviceTypClient = device.DeviceTypClient,
+        DeviceTypServer = device.DeviceTypServer,
+        FirstLevel = device.FirstLevel,
+        RoomId = device.RoomId,
+        Manufacturer = device.Manufacturer,
+        ProductDesignation = device.ProductDesignation,
+        Definition = CloneDefinition(device.Definition)
+    };
+
+    private static DeviceDefinition? CloneDefinition(DeviceDefinition? definition)
+    {
+        if (definition == null) return null;
+
+        var type = definition.DeviceType;
+        return new DeviceDefinition
+        {
+            DeviceDesignation = definition.DeviceDesignation,
+            DeviceTypClient = definition.DeviceTypClient,
+            DeviceTypServer = definition.DeviceTypServer,
+            DigitalValueOff = definition.DigitalValueOff,
+            DigitalValueOn = definition.DigitalValueOn,
+            Hidden = definition.Hidden == null ? null : new Dictionary<string, bool>(definition.Hidden),
+            DeviceType = type == null ? null : new DeviceType
+            {
+                Type = type.Type,
+                Kind = type.Kind,
+                Model = type.Model,
+                SwitchingValues = type.SwitchingValues?.Select(x => new SwitchingValue { Name = x.Name, Value = x.Value }).ToArray(),
+                TextOptions = type.TextOptions?.Select(x => new TextOption
+                {
+                    Icon = x.Icon,
+                    Name = x.Name,
+                    State = x.State,
+                    Value = x.Value
+                }).ToArray(),
+                Max = type.Max,
+                Min = type.Min,
+                Precision = type.Precision,
+                Step = type.Step
+            }
+        };
     }
 
     public SetDeviceValue? GetDigitalCommand(string? kind, bool on)

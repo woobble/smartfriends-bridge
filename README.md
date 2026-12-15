@@ -5,7 +5,21 @@ This project is a simple bridge for the Smart Friends Box and devices (Schellenb
 
 Tests have been carried out on on the Smart Friends Box but it probably also works on the Schellenberg SH1-Box.
 
-You must have the [.Net 8.0 Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) installed to use this or you must run as the docker/hassio-addon.
+You must have the [.NET 10 Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) installed to use this or run it as a Docker/Hass.io add-on.
+
+## Development
+
+The repository includes `scripts/dotnet.sh`, which runs the official .NET 10 SDK image with the repository mounted at `/workspace` and reuses `$HOME/.cache/smartfriends-bridge` for SDK and NuGet caches. Docker is the only host dependency required for this workflow.
+
+```bash
+./scripts/dotnet.sh restore source/SmartFriends.slnx
+./scripts/dotnet.sh build source/SmartFriends.slnx --configuration Release --no-restore
+./scripts/dotnet.sh test source/SmartFriends.slnx --configuration Release
+./scripts/dotnet.sh list source/SmartFriends.slnx package --vulnerable --include-transitive
+./scripts/dotnet.sh format source/SmartFriends.slnx --verify-no-changes --no-restore
+```
+
+The integration tests start an in-process MQTT broker and a local TLS SmartFriends protocol server. They do not connect to a SmartFriends Box, Home Assistant, or a production broker.
 
 A device **must** be supported by the Smart Friends Box to be controllable. So if you paired a Zigbee or Z-Wave device and do not see it in the Smart Friends app, then is unlikely you be able to control it with this bridge even though you will see the device listed.
 
@@ -55,6 +69,33 @@ REST API is a more simple passive system. You must manually configure entities i
   }
 }
 ```
+
+The connection and retry settings below are optional. Defaults are shown:
+
+| Section | Setting | Default | Description |
+| --- | --- | --- | --- |
+| `SmartFriends` | `ConnectionTimeoutSeconds` | `10` | TCP/TLS connection and login timeout. |
+| `SmartFriends` | `ResponseTimeoutMilliseconds` | `5000` | Maximum wait for a SmartFriends command response. |
+| `SmartFriends` | `RefreshIntervalSeconds` | `5` | Interval between incremental device refreshes. |
+| `SmartFriends` | `ReconnectMinimumSeconds` | `1` | Minimum reconnect delay, with jitter. |
+| `SmartFriends` | `ReconnectMaximumSeconds` | `60` | Maximum reconnect delay. |
+| `Mqtt` | `ConnectionTimeoutSeconds` | `10` | Maximum time allowed for an MQTT connection attempt. |
+| `Mqtt` | `ReconnectMinimumSeconds` | `1` | Minimum reconnect delay, with jitter. |
+| `Mqtt` | `ReconnectMaximumSeconds` | `60` | Maximum reconnect delay. |
+
+Reconnect delays increase exponentially up to the configured maximum and include jitter. Connection timeouts are clamped to one second through five minutes; command response timeouts are capped at five minutes; refresh and reconnect intervals are clamped to one second through one hour. MQTT connection failures do not prevent the REST host from starting. The SmartFriends session and MQTT connection recover independently.
+
+### MQTT availability and synchronization
+
+The retained availability topic is `{BaseTopic}/bridge/state`. Its payload is `online` only after the SmartFriends session is authenticated, the MQTT broker is connected, and initial discovery and state synchronization succeeds. It becomes `offline` when the SmartFriends session is unavailable or during graceful shutdown. MQTT publishes a retained Last Will with payload `offline` at QoS 1 for an abrupt bridge or network failure.
+
+Initial startup, MQTT reconnect, successful SmartFriends reconnect, and a `homeassistant/status` birth message with payload `online` trigger a full synchronization. It publishes retained discovery configurations, device attributes, and every known mapped device and subdevice value at QoS 1. Unknown values clear any retained value for that topic; they are not published as fabricated values. A source outage is represented separately by bridge availability. The bridge keeps a local `mqtt-state-topics.json` manifest in `DataPath` so a later authoritative sync can remove retained values for subdevice topics that disappeared while the process was stopped.
+
+The bridge subscribes only to the required command topic shapes under `{BaseTopic}` and `homeassistant/status`. It rejects malformed and retained actuator commands, and it does not queue commands while either service is disconnected. MQTT 5 preserves the retained flag for live publications, allowing retained actuator commands to be rejected. MQTT 3.1 and 3.1.1 mark retained replays delivered during subscription, which the bridge rejects, but those versions do not identify a live retained publication to an existing subscriber. Use MQTT 5 when that distinction is required.
+
+Discovery, attributes, device states, availability, and the Last Will use retained QoS 1 publications. Command subscriptions request QoS 1. A successful command call means the SmartFriends command was transmitted; the protocol does not confirm that a physical device completed the requested action.
+
+SmartFriends TLS uses the bundled CA certificate and verifies the configured host name. MQTT TLS retains the existing compatibility behavior that permits untrusted broker certificates; configure the broker on a trusted network if using this option.
 
 **Extra API parameters**:
 In order to find these values, simply open the Smart Friends App and go to the information page as illustrated:

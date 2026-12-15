@@ -38,16 +38,26 @@ public class TypeTemplateEngine
         if (File.Exists(path))
         {
             var templates = JsonConvert.DeserializeObject<TypeTemplate[]>(File.ReadAllText(path));
-            var coverTemplate = templates?.FirstOrDefault(x => x.Type == "cover" && x.Class == "shutter" && x.Parameters["state_stopped"] as long? == 0);
+            if (templates == null) return [];
+
+            foreach (var existingTemplate in templates)
+            {
+                if (existingTemplate != null) existingTemplate.Parameters ??= new Dictionary<string, object>();
+            }
+
+            var coverTemplate = templates.FirstOrDefault(x => x != null
+                && string.Equals(x.Type, "cover", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(x.Class, "shutter", StringComparison.OrdinalIgnoreCase)
+                && HasLegacyStoppedState(x.Parameters));
             if (coverTemplate != null)
             {
                 //Upgrade template
                 coverTemplate.Parameters["state_stopped"] = "Stop";
                 coverTemplate.Parameters["state_opening"] = "Up";
                 coverTemplate.Parameters["state_closing"] = "Down";
-                File.WriteAllText(path, templates!.Serialize());
+                File.WriteAllText(path, templates.Serialize());
             }
-            return templates ?? [];
+            return templates.Where(x => x != null).ToArray();
         }
 
         var template = new[]
@@ -86,6 +96,18 @@ public class TypeTemplateEngine
         };
         File.WriteAllText(path, template.Serialize());
         return template;
+    }
+
+    private static bool HasLegacyStoppedState(Dictionary<string, object>? parameters)
+    {
+        if (parameters?.TryGetValue("state_stopped", out var value) != true) return false;
+        return value switch
+        {
+            long number => number == 0,
+            int number => number == 0,
+            JValue { Type: JTokenType.Integer } number => number.Value<long>() == 0,
+            _ => false
+        };
     }
 
     public void Merge(JObject payload, DeviceMap map, string deviceId)

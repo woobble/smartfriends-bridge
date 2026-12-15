@@ -49,9 +49,9 @@ public class SmartFriendsController : ControllerBase
     }
 
     [HttpGet("{id}/{kind?}")]
-    public async Task GetImage(int id, string kind = "camera")
+    public async Task GetImage(int id, string kind = "camera", CancellationToken cancellationToken = default)
     {
-        var image = await _session.SendAction<ImageResponse>(id, kind, ObjectActionEnum.getImage);
+        var image = await _session.SendAction<ImageResponse>(id, kind, ObjectActionEnum.getImage, cancellationToken);
         if (image == null)
         {
             Response.StatusCode = (int)HttpStatusCode.NotFound;
@@ -59,11 +59,11 @@ public class SmartFriendsController : ControllerBase
         }
         Response.Headers.ContentType = image.Image.MimeType;
         Response.Headers.ContentLength = image.Image.Data.Length;
-        await Response.Body.WriteAsync(image.Image.Data);
+        await Response.Body.WriteAsync(image.Image.Data, cancellationToken);
     }
 
     [HttpGet("{id}/{kind}/{value?}")]
-    public async Task<bool> Set(int id, string? kind, string? value)
+    public async Task<bool> Set(int id, string? kind, string? value, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(value))
         {
@@ -71,7 +71,7 @@ public class SmartFriendsController : ControllerBase
             kind = null;
         }
 
-        _logger.LogInformation($"Set: {id}: {value}");
+        _logger.LogInformation("Set: {DeviceId}: {Value}", id, value);
 
         var values = Regex.Split(value, "[^\\d]+");
         if (values.Length == 3)
@@ -82,17 +82,17 @@ public class SmartFriendsController : ControllerBase
                 S = int.Parse(values[1]),
                 V = int.Parse(values[2])
             };
-            return await _session.SetDeviceValue(id, kind, hsv);
+            return await _session.SetDeviceValue(id, kind, hsv, cancellationToken);
         }
 
         if (int.TryParse(value, out var intValue))
         {
-            return await _session.SetDeviceValue(id, kind, intValue);
+            return await _session.SetDeviceValue(id, kind, intValue, cancellationToken);
         }
         if (bool.TryParse(value, out var boolValue))
         {
-            return await _session.SetDeviceValue(id, kind, boolValue);
+            return await _session.SetDeviceValue(id, kind, boolValue, cancellationToken);
         }
-        return await _session.SetDeviceValue(id, kind, value);
+        return await _session.SetDeviceValue(id, kind, value, cancellationToken);
     }
 }

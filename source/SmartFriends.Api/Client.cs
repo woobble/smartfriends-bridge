@@ -5,6 +5,7 @@ using SmartFriends.Api.Interfaces;
 using SmartFriends.Api.JsonConvertes;
 using SmartFriends.Api.Models;
 using SmartFriends.Api.Models.Commands;
+using SmartFriends.Api.Protocol;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
@@ -13,264 +14,372 @@ using System.Text;
 
 namespace SmartFriends.Api;
 
-public class Client : IClient
+public class Client : IClient, IAsyncDisposable
 {
-    private readonly SemaphoreSlim _commandSemaphore = new SemaphoreSlim(1, 1);
-    private readonly SemaphoreSlim _connectionSemaphore = new SemaphoreSlim(1, 1);
+    private readonly SemaphoreSlim _openSemaphore = new(1, 1);
+    private readonly SemaphoreSlim _requestSemaphore = new(1, 1);
+    private readonly SemaphoreSlim _writeSemaphore = new(1, 1);
+    private readonly object _stateLock = new();
+    private readonly object _connectionTransitionLock = new();
     private readonly Configuration _configuration;
     private readonly ILogger _logger;
+    private readonly Func<SslClientAuthenticationOptions>? _tlsOptionsFactory;
 
     private TcpClient? _client;
     private SslStream? _stream;
     private GatewayInfo? _deviceInfo;
-    private Thread? _readerThread;
-    private CancellationTokenSource? _tokenSource;
+    private CancellationTokenSource? _connectionLifetime;
+    private Task? _readerTask;
+    private int _connected;
+    private int _disposed;
 
-    public bool Connected { get; private set; }
+    public bool Connected => Volatile.Read(ref _connected) != 0;
 
-    public string? GatewayDevice => _deviceInfo?.Hardware;
+    public string? GatewayDevice
+    {
+        get
+        {
+            lock (_stateLock) return _deviceInfo?.Hardware;
+        }
+    }
 
     public event EventHandler<DeviceValue>? DeviceUpdated;
     public event EventHandler<Message>? MessageReceived;
+    public event EventHandler<bool>? ConnectionStateChanged;
 
     public Client(Configuration configuration, ILogger logger)
+        : this(configuration, logger, tlsOptionsFactory: null)
+    {
+    }
+
+    internal Client(
+        Configuration configuration,
+        ILogger logger,
+        Func<SslClientAuthenticationOptions>? tlsOptionsFactory)
     {
         _configuration = configuration;
         _logger = logger;
+        _tlsOptionsFactory = tlsOptionsFactory;
     }
 
-    public void Dispose()
+    public async Task<bool> Open(CancellationToken cancellationToken = default)
     {
-        Connected = false;
-        _stream?.Close();
-        _stream?.Dispose();
-        _client?.Close();
-        _client?.Dispose();
-        GC.SuppressFinalize(this);
-    }
-
-    public async Task<bool> Open()
-    {
-        if (Connected) return Connected;
-
-        await _connectionSemaphore.WaitAsync();
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        await _openSemaphore.WaitAsync(cancellationToken);
         try
         {
-            if (Connected) return Connected;
-            _logger.LogInformation($"Connecting to {_configuration.Host}");
-            var cert = X509CertificateLoader.LoadCertificateFromFile(Path.Combine(new FileInfo(GetType().Assembly.Location).DirectoryName ?? string.Empty, "CA.pem"));
-            _client = new TcpClient(_configuration.Host, _configuration.Port);
-            _stream = new SslStream(_client.GetStream(), false, ValidateServerCertificate, null);
-            await _stream.AuthenticateAsClientAsync(_configuration.Host, new X509CertificateCollection(new X509Certificate[] { cert }), SslProtocols.Tls12, false);
-            await EnsureReader(true);
-            await StartSession();
-            Connected = !string.IsNullOrEmpty(_deviceInfo?.SessionId);
+            if (Connected) return true;
+            await Close(cancellationToken);
 
-            if (!Connected)
-            {
-                _logger.LogError("Login failed!");
-            }
-            else
-            {
-                _logger.LogInformation($"Logged in to {_deviceInfo?.Hardware}");
-            }
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(_configuration.ConnectionTimeoutSeconds, 1, 300)));
 
-            return Connected;
-        }
-        catch (Exception e)
-        {
-            _logger.LogError(e, "Failed to open socket to host");
-            await Close();
-            return false;
-        }
-        finally
-        {
-            _connectionSemaphore.Release();
-        }
-    }
-
-    private async Task EnsureConnection()
-    {
-        if (!Connected)
-        {
-            await Open();
-        }
-
-        await EnsureReader();
-    }
-
-    private async Task EnsureReader(bool forceRestart = false)
-    {
-        if (!forceRestart && (_readerThread?.IsAlive ?? false)) return;
-
-        if (_tokenSource != null)
-        {
-            await _tokenSource.CancelAsync();
-        }
-        while (_readerThread?.IsAlive ?? false)
-        {
-            await Task.Delay(10);
-        }
-
-        _readerThread = new Thread(Reader);
-        _tokenSource = new CancellationTokenSource();
-        _readerThread.Start(_tokenSource.Token);
-    }
-
-    public Task Close()
-    {
-        Connected = false;
-        _tokenSource?.Cancel();
-        _stream?.Close();
-        _stream?.Dispose();
-        _client?.Close();
-        _client?.Dispose();
-        _deviceInfo = null;
-        return Task.CompletedTask;
-    }
-
-    public Task SendAndReceiveCommand<T>(CommandBase command, Action<T?> action, int timeout = 2500)
-    {
-        return SendAndReceiveCommand<T>(command, a => { action.Invoke(a); return Task.CompletedTask; }, timeout);
-    }
-
-    public Task SendAndReceiveCommand<T>(CommandBase command, Func<T?, Task> action, int timeout = 2500)
-    {
-        var finished = false;
-        EventHandler<Message>? handler = null;
-        handler = (_, message) =>
-        {
-            if (!command.IsReponse(message)) return;
-
-            MessageReceived -= handler;
-            if (typeof(T) == typeof(Message))
-            {
-                action.Invoke((T)(object)message).GetAwaiter().OnCompleted(() => finished = true);
-            }
-            else
-            {
-                action.Invoke(message.Response.ToObject<T>()).GetAwaiter().OnCompleted(() => finished = true);
-            }
-        };
-        MessageReceived += handler;
-        _ = SendCommand(command).ConfigureAwait(false);
-
-        //Wait until the whole operation completes
-        return Task.Run(async () =>
-        {
+            TcpClient? client = null;
+            SslStream? stream = null;
+            CancellationTokenSource? lifetime = null;
             try
             {
-                using var token = new CancellationTokenSource(timeout);
-                while (!finished && !token.IsCancellationRequested)
-                {
-                    await Task.Delay(10, token.Token);
-                }
-            }
-            catch (TaskCanceledException) { }
-        });
-    }
+                _logger.LogInformation("Connecting to {Host}:{Port}", _configuration.Host, _configuration.Port);
+                client = new TcpClient();
+                await client.ConnectAsync(_configuration.Host, _configuration.Port, timeout.Token);
 
-    public async Task SendCommand(CommandBase command)
-    {
-        if (!command.SkipEnsure || _stream == null)
-        {
-            await EnsureConnection();
-        }
-        command.SessionId = _deviceInfo?.SessionId;
-        var json = Serialize(command);
-        _logger.LogDebug($"Send: {json}");
-        await _commandSemaphore.WaitAsync();
-        try
-        {
-            await _stream!.WriteAsync(Encoding.UTF8.GetBytes(json));
+                stream = new SslStream(client.GetStream(), leaveInnerStreamOpen: false);
+                await AuthenticateAsync(stream, timeout.Token);
+
+                lifetime = new CancellationTokenSource();
+                lock (_stateLock)
+                {
+                    _client = client;
+                    _stream = stream;
+                    _connectionLifetime = lifetime;
+                    _readerTask = ReadMessagesAsync(stream, lifetime.Token);
+                }
+
+                var gateway = await StartSession(timeout.Token);
+                if (string.IsNullOrWhiteSpace(gateway?.SessionId))
+                {
+                    _logger.LogError("SmartFriends authentication failed.");
+                    await Close(cancellationToken);
+                    return false;
+                }
+
+                if (!SetConnected(true, stream, gateway))
+                    throw new IOException("The SmartFriends connection closed during authentication.");
+
+                _logger.LogInformation("Logged in to {GatewayDevice}", gateway.Hardware);
+                return true;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                if (stream == null || !CloseOwnedConnection(stream)) ReleaseConnection(stream, client, lifetime);
+                throw;
+            }
+            catch (Exception exception)
+            {
+                _logger.LogError(exception, "Failed to establish an authenticated SmartFriends connection.");
+                if (stream == null || !CloseOwnedConnection(stream)) ReleaseConnection(stream, client, lifetime);
+                if (timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                {
+                    return false;
+                }
+
+                return false;
+            }
         }
         finally
         {
-            _commandSemaphore.Release();
+            _openSemaphore.Release();
         }
     }
 
-    private async Task StartSession()
+    private async Task AuthenticateAsync(SslStream stream, CancellationToken cancellationToken)
     {
-        _logger.LogInformation($"Logging in as {_configuration.Username}");
-
-        await SendAndReceiveCommand<SaltInfo>(new Hello(_configuration.Username), async info =>
+        if (_tlsOptionsFactory != null)
         {
-            if (info == null)
-            {
-                _logger.LogInformation("Invalid Salt");
-                return;
-            }
+            await stream.AuthenticateAsClientAsync(_tlsOptionsFactory(), cancellationToken);
+            return;
+        }
 
-            var digest = LoginHelper.CalculateDigest(_configuration.Password, info);
-            await SendAndReceiveCommand<GatewayInfo>(new Login(_configuration.Username, digest, _configuration.CSymbol + _configuration.CSymbolAddon, _configuration.ShcVersion, _configuration.ShApiVersion),
-                gateway =>
-                {
-                    _deviceInfo = gateway;
-                }).ConfigureAwait(false);
-        });
+        using var rootCertificate = X509CertificateLoader.LoadCertificateFromFile(
+            Path.Combine(AppContext.BaseDirectory, "CA.pem"));
+        var chainPolicy = new X509ChainPolicy
+        {
+            TrustMode = X509ChainTrustMode.CustomRootTrust,
+            RevocationMode = X509RevocationMode.NoCheck
+        };
+        chainPolicy.CustomTrustStore.Add(rootCertificate);
+
+        await stream.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+        {
+            TargetHost = _configuration.Host,
+            EnabledSslProtocols = SslProtocols.Tls12,
+            CertificateChainPolicy = chainPolicy
+        }, cancellationToken);
     }
 
-    private static bool ValidateServerCertificate(object sender, X509Certificate? certificate, X509Chain? chain, SslPolicyErrors sslPolicyErrors) => true;
+    private async Task<GatewayInfo?> StartSession(CancellationToken cancellationToken)
+    {
+        _logger.LogInformation("Logging in as {Username}", _configuration.Username);
+        SaltInfo? salt = null;
+        await SendAndReceiveCommand<SaltInfo>(new Hello(_configuration.Username), value => salt = value,
+            timeout: Math.Clamp(_configuration.ResponseTimeoutMilliseconds, 1, 300_000), cancellationToken: cancellationToken);
+        if (salt == null)
+        {
+            _logger.LogError("SmartFriends did not return a login salt.");
+            return null;
+        }
 
-    private void Reader(object? input)
+        var digest = LoginHelper.CalculateDigest(_configuration.Password, salt);
+        GatewayInfo? gateway = null;
+        await SendAndReceiveCommand<GatewayInfo>(
+            new Login(_configuration.Username, digest, _configuration.CSymbol + _configuration.CSymbolAddon,
+                _configuration.ShcVersion, _configuration.ShApiVersion),
+            value => gateway = value,
+            timeout: Math.Clamp(_configuration.ResponseTimeoutMilliseconds, 1, 300_000),
+            cancellationToken: cancellationToken);
+        return gateway;
+    }
+
+    public async Task Close(CancellationToken cancellationToken = default)
+    {
+        var connection = DetachConnection();
+        ReleaseConnection(connection.Stream, connection.Client, connection.Lifetime);
+        if (connection.ReaderTask == null || Task.CurrentId == connection.ReaderTask.Id) return;
+
+        try
+        {
+            await connection.ReaderTask.WaitAsync(TimeSpan.FromSeconds(2), cancellationToken);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // The reader is canceled as part of connection disposal.
+        }
+        catch (TimeoutException)
+        {
+            _logger.LogDebug("SmartFriends reader did not stop within the shutdown timeout.");
+        }
+    }
+
+    public Task SendAndReceiveCommand<T>(
+        CommandBase command,
+        Action<T?> action,
+        int timeout = 2500,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        return SendAndReceiveCommand<T>(command, value =>
+        {
+            action(value);
+            return Task.CompletedTask;
+        }, timeout, cancellationToken);
+    }
+
+    public async Task SendAndReceiveCommand<T>(
+        CommandBase command,
+        Func<T?, Task> action,
+        int timeout = 2500,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        ArgumentNullException.ThrowIfNull(action);
+        if (timeout <= 0) throw new ArgumentOutOfRangeException(nameof(timeout));
+
+        await _requestSemaphore.WaitAsync(cancellationToken);
+        try
+        {
+            var (stream, lifetimeToken) = GetConnection();
+            using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetimeToken);
+            operation.CancelAfter(timeout);
+
+            var response = new TaskCompletionSource<Message>(TaskCreationOptions.RunContinuationsAsynchronously);
+            EventHandler<Message>? handler = null;
+            handler = (_, message) =>
+            {
+                try
+                {
+                    if (message.ResponseCode == -1 || command.IsReponse(message))
+                    {
+                        response.TrySetResult(message);
+                    }
+                }
+                catch (Exception exception)
+                {
+                    response.TrySetException(exception);
+                }
+            };
+
+            MessageReceived += handler;
+            try
+            {
+                Message result;
+                try
+                {
+                    await SendCommandCore(command, operation.Token, closeOnCancellation: false);
+                    result = await response.Task.WaitAsync(operation.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        CloseOwnedConnection(stream);
+                        throw;
+                    }
+
+                    if (lifetimeToken.IsCancellationRequested)
+                    {
+                        throw new IOException("The SmartFriends connection closed while waiting for a response.");
+                    }
+
+                    CloseOwnedConnection(stream);
+                    throw new TimeoutException($"Timed out waiting for the {command.Command} response.");
+                }
+
+                if (result.ResponseCode == -1)
+                {
+                    throw new IOException($"SmartFriends rejected {command.Command}: {result.Response["errorCode"]}");
+                }
+
+                var value = typeof(T) == typeof(Message)
+                    ? (T)(object)result
+                    : result.Response.ToObject<T>();
+                await action(value);
+            }
+            finally
+            {
+                MessageReceived -= handler;
+            }
+        }
+        finally
+        {
+            _requestSemaphore.Release();
+        }
+    }
+
+    public async Task SendCommand(CommandBase command, CancellationToken cancellationToken = default)
+    {
+        await SendCommandCore(command, cancellationToken, closeOnCancellation: true);
+    }
+
+    private async Task SendCommandCore(CommandBase command, CancellationToken cancellationToken, bool closeOnCancellation)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        var (stream, lifetimeToken) = GetConnection();
+        if (!command.SkipEnsure && !Connected)
+        {
+            throw new IOException("The SmartFriends session is not authenticated.");
+        }
+
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetimeToken);
+        lock (_stateLock) command.SessionId = _deviceInfo?.SessionId;
+        var json = Serialize(command);
+        _logger.LogDebug("Send: {Command}", json.TrimEnd());
+
+        await _writeSemaphore.WaitAsync(operation.Token);
+        try
+        {
+            await stream.WriteAsync(Encoding.UTF8.GetBytes(json), operation.Token);
+            await stream.FlushAsync(operation.Token);
+        }
+        catch (Exception exception) when (exception is IOException or SocketException or ObjectDisposedException)
+        {
+            _logger.LogWarning(exception, "SmartFriends command transmission failed.");
+            CloseOwnedConnection(stream);
+            throw;
+        }
+        catch (OperationCanceledException) when (closeOnCancellation)
+        {
+            CloseOwnedConnection(stream);
+            throw;
+        }
+        finally
+        {
+            _writeSemaphore.Release();
+        }
+    }
+
+    private async Task ReadMessagesAsync(SslStream stream, CancellationToken cancellationToken)
     {
         try
         {
-            if (input is not CancellationToken token) throw new Exception("Thead send null cancelation token");
-
-            while (!token.IsCancellationRequested)
+            await foreach (var frame in SmartFriendsMessageReader.ReadFramesAsync(stream, cancellationToken))
             {
-                var buffer = new byte[1024];
-                var messageData = new StringBuilder();
-                int bytes;
-                do
+                var message = Deserialize<Message>(frame);
+                if (message == null)
                 {
-                    bytes = _stream!.ReadAsync(buffer, 0, buffer.Length, token).Result;
-
-                    var decoder = Encoding.UTF8.GetDecoder();
-                    var chars = new char[decoder.GetCharCount(buffer, 0, bytes)];
-                    decoder.GetChars(buffer, 0, bytes, chars, 0);
-                    messageData.Append(chars);
-
-                    if (chars.Last() == '\n')
-                    {
-                        break;
-                    }
-                } while (bytes != 0 && !token.IsCancellationRequested);
-
-                try
-                {
-                    foreach (var subMessage in messageData.ToString().Split("\r\n", StringSplitOptions.RemoveEmptyEntries))
-                    {
-                        var message = Deserialize<Message>(subMessage);
-                        HandleMessage(message);
-                    }
+                    _logger.LogWarning("Received malformed SmartFriends JSON frame: {Frame}", frame);
+                    continue;
                 }
-                catch
-                {
-                    _logger.LogInformation($"Received invalid json message: {messageData}");
-                }
+
+                HandleMessage(message);
+            }
+
+            if (!cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogWarning("SmartFriends closed the connection.");
             }
         }
-        catch (Exception e)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            //Only log if still connected.
-            if (Connected)
-            {
-                _logger.LogError(e, "Connection closed");
-                Close().ConfigureAwait(false);
-            }
+            // Expected when the session is closed or replaced.
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(exception, "SmartFriends message reader stopped.");
+        }
+        finally
+        {
+            CloseOwnedConnection(stream);
         }
     }
 
-    private void HandleMessage(Message? message)
+    private void HandleMessage(Message message)
     {
-        if (message == null || message.ResponseCode == 5) return;
+        if (message.ResponseCode == 5) return;
 
         if (message.ResponseCode == -1)
         {
-            _logger.LogError($"ErrorCode: {message.Response["errorCode"]}");
+            _logger.LogError("SmartFriends error code: {ErrorCode}", message.Response["errorCode"]);
+            RaiseMessageReceived(message);
             return;
         }
 
@@ -278,29 +387,47 @@ public class Client : IClient
         {
             case "newDeviceValue":
                 var deviceValue = message.Response.ToObject<DeviceValue>();
-                if (deviceValue != null)
-                {
-                    DeviceUpdated?.Invoke(this, deviceValue);
-                }
+                if (deviceValue != null) RaiseDeviceUpdated(deviceValue);
                 break;
             case "newSwitchingSequenceInfo":
-                _logger.LogInformation($"Received Switch Sequence Info: {message.Response["switchingSequenceID"]}, nextActivationTime: {message.Response["nextActivationTime"]}");
+                _logger.LogInformation("Received switch sequence info {SequenceId}, next activation {Time}",
+                    message.Response["switchingSequenceID"], message.Response["nextActivationTime"]);
                 break;
             case "newSwitchingSequenceStatus":
-                _logger.LogInformation($"Received Switch Sequence: {message.Response["switchingSequenceID"]}, status: {message.Response["status"]}");
+                _logger.LogInformation("Received switch sequence {SequenceId}, status {Status}",
+                    message.Response["switchingSequenceID"], message.Response["status"]);
                 break;
             case "newDeviceInfo":
-                _logger.LogInformation($"Received new device: {message.Response}");
+                _logger.LogInformation("Received new device info: {DeviceInfo}", message.Response);
                 break;
             default:
-                MessageReceived?.Invoke(this, message);
+                RaiseMessageReceived(message);
                 break;
         }
     }
 
-    private static string Serialize(object input)
+    private void RaiseDeviceUpdated(DeviceValue value)
     {
-        return JsonConvert.SerializeObject(input) + "\n";
+        var handlers = DeviceUpdated;
+        if (handlers == null) return;
+
+        foreach (EventHandler<DeviceValue> handler in handlers.GetInvocationList())
+        {
+            try { handler(this, value); }
+            catch (Exception exception) { _logger.LogError(exception, "Device update handler failed."); }
+        }
+    }
+
+    private void RaiseMessageReceived(Message message)
+    {
+        var handlers = MessageReceived;
+        if (handlers == null) return;
+
+        foreach (EventHandler<Message> handler in handlers.GetInvocationList())
+        {
+            try { handler(this, message); }
+            catch (Exception exception) { _logger.LogError(exception, "Message handler failed."); }
+        }
     }
 
     private T? Deserialize<T>(string input)
@@ -311,12 +438,140 @@ public class Client : IClient
             {
                 TypeNameHandling = TypeNameHandling.Objects,
                 Converters = [new BooleanNumberConverter(), new TextOptionArrayConverter(), new HasHsvValueConverter(), new HsvValueConverter()]
-            }) ?? default;
+            });
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            _logger.LogError(ex, "Unable to parse message");
+            _logger.LogError(exception, "Unable to parse SmartFriends message.");
             return default;
         }
+    }
+
+    private static string Serialize(object input) => JsonConvert.SerializeObject(input) + "\n";
+
+    private (SslStream Stream, CancellationToken LifetimeToken) GetConnection()
+    {
+        lock (_stateLock)
+        {
+            if (_stream == null || _connectionLifetime == null)
+            {
+                throw new IOException("The SmartFriends TCP/TLS connection is not open.");
+            }
+
+            return (_stream, _connectionLifetime.Token);
+        }
+    }
+
+    private (SslStream? Stream, TcpClient? Client, CancellationTokenSource? Lifetime, Task? ReaderTask) DetachConnection()
+    {
+        EventHandler<bool>? handlers;
+        (SslStream? Stream, TcpClient? Client, CancellationTokenSource? Lifetime, Task? ReaderTask) connection;
+        lock (_connectionTransitionLock)
+        {
+            lock (_stateLock)
+            {
+                connection = DetachConnectionLocked();
+                handlers = SetConnectedLocked(false);
+            }
+
+            RaiseConnectionStateChanged(handlers, connected: false);
+        }
+
+        return connection;
+    }
+
+    private (SslStream? Stream, TcpClient? Client, CancellationTokenSource? Lifetime, Task? ReaderTask) DetachConnectionLocked()
+    {
+        var connection = (_stream, _client, _connectionLifetime, _readerTask);
+        _stream = null;
+        _client = null;
+        _connectionLifetime = null;
+        _readerTask = null;
+        _deviceInfo = null;
+        return connection;
+    }
+
+    private bool CloseOwnedConnection(SslStream stream)
+    {
+        EventHandler<bool>? handlers;
+        (SslStream? Stream, TcpClient? Client, CancellationTokenSource? Lifetime, Task? ReaderTask) connection;
+        lock (_connectionTransitionLock)
+        {
+            lock (_stateLock)
+            {
+                if (!ReferenceEquals(_stream, stream)) return false;
+                connection = DetachConnectionLocked();
+                handlers = SetConnectedLocked(false);
+            }
+
+            RaiseConnectionStateChanged(handlers, connected: false);
+        }
+
+        ReleaseConnection(connection.Stream, connection.Client, connection.Lifetime);
+        return true;
+    }
+
+    private void ReleaseConnection(SslStream? stream, TcpClient? client, CancellationTokenSource? lifetime)
+    {
+        try { lifetime?.Cancel(); }
+        catch (ObjectDisposedException) { }
+        try { stream?.Dispose(); }
+        catch (Exception exception) { _logger.LogDebug(exception, "Error disposing SmartFriends TLS stream."); }
+        try { client?.Dispose(); }
+        catch (Exception exception) { _logger.LogDebug(exception, "Error disposing SmartFriends TCP client."); }
+        try { lifetime?.Dispose(); }
+        catch (ObjectDisposedException) { }
+    }
+
+    private bool SetConnected(bool connected, SslStream owner, GatewayInfo gateway)
+    {
+        EventHandler<bool>? handlers;
+        lock (_connectionTransitionLock)
+        {
+            lock (_stateLock)
+            {
+                if (!ReferenceEquals(_stream, owner) || _connectionLifetime?.IsCancellationRequested != false) return false;
+                _deviceInfo = gateway;
+                handlers = SetConnectedLocked(connected);
+            }
+
+            RaiseConnectionStateChanged(handlers, connected);
+        }
+
+        return true;
+    }
+
+    private EventHandler<bool>? SetConnectedLocked(bool connected)
+    {
+        var previous = Interlocked.Exchange(ref _connected, connected ? 1 : 0) != 0;
+        return previous == connected ? null : ConnectionStateChanged;
+    }
+
+    private void RaiseConnectionStateChanged(EventHandler<bool>? handlers, bool connected)
+    {
+        if (handlers == null) return;
+        foreach (EventHandler<bool> handler in handlers.GetInvocationList())
+        {
+            try { handler(this, connected); }
+            catch (Exception exception) { _logger.LogError(exception, "Connection state handler failed."); }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        var connection = DetachConnection();
+        ReleaseConnection(connection.Stream, connection.Client, connection.Lifetime);
+        GC.SuppressFinalize(this);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        await Close();
+        _openSemaphore.Dispose();
+        _requestSemaphore.Dispose();
+        _writeSemaphore.Dispose();
+        GC.SuppressFinalize(this);
     }
 }
