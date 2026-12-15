@@ -5,7 +5,7 @@ This project is a simple bridge for the Smart Friends Box and devices (Schellenb
 
 Tests have been carried out on on the Smart Friends Box but it probably also works on the Schellenberg SH1-Box.
 
-You must have the [.NET 10 Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) installed to use this or run it as a Docker/Hass.io add-on.
+The project targets .NET 10. Run it in the official .NET 10 container image, or use the self-contained Linux archives, which do not need a separately installed .NET runtime.
 
 ## Development
 
@@ -25,10 +25,7 @@ A device **must** be supported by the Smart Friends Box to be controllable. So i
 
 ## Installing
 
-Recommended to use the HASSIO add-on. Add to the Supervisor Add-on store
-`https://github.com/GimpArm/hassio-addons`
-
-See readme specific to service type for other install methods.
+Native Debian 13 and Docker Compose deployment instructions are in [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md). Existing native installations should follow [docs/MIGRATION.md](docs/MIGRATION.md) before upgrading. The legacy Home Assistant add-on may need its add-on configuration updated to provide the required REST key and SmartFriends credentials.
 
 ## How to use the bridge?
 
@@ -41,34 +38,21 @@ REST API is a more simple passive system. You must manually configure entities i
 
 ### Configuration
 
-**Both MQTT and REST API must be configured to talk to the Smart Friends Box.**
+Set SmartFriends credentials and the REST API key through your service environment or an untracked secret file. Do not commit credentials in `appsettings.json`.
 
-- Open the (appsettings.json) and change it accordingly:
-```yaml
-{
-  "SmartFriends": {
-    "Username": "", #---------------> Username (case sensitive)
-    "Password": "", #---------------> Password
-    "Host": "", #-------------------> IP of your Smart Friends Box
-    "Port": 4300, #-----------------> Port of the box, generally 4300/tcp
-    "CSymbol": "D19033", #----------> Extra param 1
-    "CSymbolAddon": "i", #----------> Extra param 2
-    "ShcVersion": "2.21.1", #-------> Extra param 3
-    "ShApiVersion":  "2.20" #-------> Extra param 4
-  },
-  "Mqtt": {
-    "Enabled": false, #-------------------> Flag whether to enabled or disable the MQTT client.
-    "DataPath": "/config/smartfriends2mqtt", #---------------------> Directory path to where the deviceMap.json and typeTemplate.json files are stored.
-    "BaseTopic": "smartfriends2mqtt", #---> Base MQTT topic to store device information. Ok to leave as is.
-    "Server": "homeassistant", #----------> Broker server name or ip.
-    "Port": 1883, #-----------------------> Broker port, most likely 1883.
-    "User": "mqtt", #---------------------> Broker client username.
-    "Password": "4mqPass!", #-------------> Broker client password.
-    "UseSsl": false, #--------------------> Flag whether the broker requires SSL or not.
-    "ProtocolVersion": "V500" #-----------> One of V310=3, V311=4, V500=5. If you have no problems, no need to change.
-  }
-}
+```text
+SmartFriends__Host=smartfriends.local
+SmartFriends__Username=<SmartFriends account>
+SmartFriends__Password=<SmartFriends password>
+Rest__Enabled=true
+Rest__ApiKey=<random secret with at least 32 bytes>
+Rest__ReadOnly=false
+Mqtt__Enabled=false
+Mqtt__ConfigurationPath=/etc/smartfriends-bridge
+Mqtt__DataPath=/var/lib/smartfriends-bridge
 ```
+
+Generate a REST key with `openssl rand -hex 32`. `Rest:ApiKey` is required while REST is enabled. Set `Rest:ReadOnly=true` to keep authenticated GET access while disabling all controls, or `Rest:Enabled=false` to turn off REST routes. `/health/live` and `/health/ready` remain anonymous and expose only a liveness or readiness boolean.
 
 The connection and retry settings below are optional. Defaults are shown:
 
@@ -82,6 +66,13 @@ The connection and retry settings below are optional. Defaults are shown:
 | `Mqtt` | `ConnectionTimeoutSeconds` | `10` | Maximum time allowed for an MQTT connection attempt. |
 | `Mqtt` | `ReconnectMinimumSeconds` | `1` | Minimum reconnect delay, with jitter. |
 | `Mqtt` | `ReconnectMaximumSeconds` | `60` | Maximum reconnect delay. |
+| `Mqtt` | `ConfigurationPath` | `DataPath` when omitted | Read-only location of `deviceMap.json` and `typeTemplate.json`. |
+| `Mqtt` | `DataPath` | `data` | Persistent location for the MQTT state manifest and cover positions. |
+| `Mqtt` | `CertificateAuthorityPath` | system trust | Optional broker CA certificate when TLS is enabled. |
+| `Mqtt` | `ServerCertificateSha256` | unset | Optional leaf-certificate SHA-256 pin, in addition to normal chain and hostname validation. |
+| `Mqtt` | `AllowMqtt311ActuatorCommands` | `false` | Opt in to MQTT 3.1/3.1.1 actuator subscriptions despite their retained-command ambiguity. |
+| `SmartFriends` | `CertificateAuthorityPath` | bundled `CA.pem` | Optional manufacturer or operator CA certificate. |
+| `SmartFriends` | `ServerCertificateSha256` | unset | Optional leaf-certificate SHA-256 pin, in addition to chain and hostname validation. |
 
 Reconnect delays increase exponentially up to the configured maximum and include jitter. Connection timeouts are clamped to one second through five minutes; command response timeouts are capped at five minutes; refresh and reconnect intervals are clamped to one second through one hour. MQTT connection failures do not prevent the REST host from starting. The SmartFriends session and MQTT connection recover independently.
 
@@ -91,11 +82,13 @@ The retained availability topic is `{BaseTopic}/bridge/state`. Its payload is `o
 
 Initial startup, MQTT reconnect, successful SmartFriends reconnect, and a `homeassistant/status` birth message with payload `online` trigger a full synchronization. It publishes retained discovery configurations, device attributes, and every known mapped device and subdevice value at QoS 1. Unknown values clear any retained value for that topic; they are not published as fabricated values. A source outage is represented separately by bridge availability. The bridge keeps a local `mqtt-state-topics.json` manifest in `DataPath` so a later authoritative sync can remove retained values for subdevice topics that disappeared while the process was stopped.
 
-The bridge subscribes only to the required command topic shapes under `{BaseTopic}` and `homeassistant/status`. It rejects malformed and retained actuator commands, and it does not queue commands while either service is disconnected. MQTT 5 preserves the retained flag for live publications, allowing retained actuator commands to be rejected. MQTT 3.1 and 3.1.1 mark retained replays delivered during subscription, which the bridge rejects, but those versions do not identify a live retained publication to an existing subscriber. Use MQTT 5 when that distinction is required.
+The bridge subscribes only to command topics for devices in `deviceMap.json`, plus `homeassistant/status`. It rejects malformed, out-of-map and retained actuator commands, and it does not queue commands while either service is disconnected. MQTT 5 preserves the retained flag for live publications, allowing those commands to be rejected. MQTT 3.1 and 3.1.1 cannot distinguish a live retained command from a fresh command, so actuator subscriptions are disabled by default for those protocol versions. Setting `Mqtt:AllowMqtt311ActuatorCommands=true` restores them with that risk; use MQTT 5 where possible.
 
 Discovery, attributes, device states, availability, and the Last Will use retained QoS 1 publications. Command subscriptions request QoS 1. A successful command call means the SmartFriends command was transmitted; the protocol does not confirm that a physical device completed the requested action.
 
-SmartFriends TLS uses the bundled CA certificate and verifies the configured host name. MQTT TLS retains the existing compatibility behavior that permits untrusted broker certificates; configure the broker on a trusted network if using this option.
+SmartFriends TLS validates the configured trust chain, certificate validity and `SmartFriends:Host` name against the bundled CA unless another CA file is configured. MQTT TLS uses standard chain, expiration and hostname validation; an explicitly configured private CA or certificate pin supplements validation. There is no insecure TLS bypass. Plain MQTT remains available when `Mqtt:UseSsl=false` is deliberately selected for a trusted network.
+
+For the full security model, REST migration policy, MQTT ACL example and certificate rotation guidance, see [docs/SECURITY.md](docs/SECURITY.md).
 
 ### Native and timed cover tracking
 
@@ -147,7 +140,7 @@ The bridge uses Home Assistant coordinates internally: 0 is closed and 100 is op
 
 Timed covers retain the existing discovery identity and device identifier. Mapping parameters for safe presentation fields such as `name`, `icon`, `entity_category`, and `entity_picture` are applied. Parameters that change command topics, position topics, payloads, or position templates are ignored for timed covers so the estimate remains in Home Assistant coordinates. Native mappings still use the full existing template and override behavior.
 
-The REST API exposes `GET /covers` and `GET /covers/{id}` for timed-cover snapshots. The existing `/set/{id}/{kind}/{value}` route also controls timed covers, including `up`, `down`, `stop`, and `position/{value}` commands. For example, `GET /set/6726/position/50` moves to an estimated 50% target. `POST /covers/{id}/position/{position}` records a manual correction without moving the motor; first stop and physically check the cover, then enter its observed position. `POST /covers/{id}/calibrate/open` or `/covers/{id}/calibrate/closed` explicitly runs the motor to that hardware endstop using the configured travel duration and margin. Calibration status records completion of the timed run and Stop transmission, not sensor-confirmed endpoint feedback.
+The REST API exposes authenticated `GET /covers` and `GET /covers/{id}` snapshots. Authenticated `POST /set/{id}/{kind?}` accepts a JSON body such as `{"value":"up"}` and controls timed covers, including `up`, `down`, `stop`, and `position` commands. `POST /covers/{id}/position/{position}` records a manual correction without moving the motor; first stop and physically check the cover, then enter its observed position. `POST /covers/{id}/calibrate/open` or `/covers/{id}/calibrate/closed` explicitly runs the motor to that hardware endstop using the configured travel duration and margin. Calibration status records completion of the timed run and Stop transmission, not sensor-confirmed endpoint feedback.
 
 Timed positions and travel-configuration fingerprints are stored atomically in `positions.json` under `Mqtt:DataPath`. Stationary estimates are restored after restart. An interrupted or uncertain operation is restored as uncertain and is never extrapolated across downtime or replayed. A change to tracking mode or measured durations invalidates the prior estimate. Use a manual correction after checking the cover or run an explicit endstop calibration before requesting an intermediate position.
 
@@ -239,45 +232,31 @@ And you will see an output like this:
 ```
 
 # Using REST API
-The service exposes a simple REST API which you can call to control your devices. Below are examples of the raw endpoints, followed by **Home Assistant examples using the `rest` integration** (REST sensors + `rest_command`) instead of `command_line` / `shell_command`.
+The service exposes a bearer-authenticated REST API. Send `Authorization: Bearer <REST_API_KEY>` on every API request. State-changing operations use POST with a JSON body. Legacy GET controls return 405 unless `Rest:AllowLegacyGetCommands=true` is explicitly enabled; that compatibility setting is discouraged because URL paths can be retained in proxy and client logs. See [docs/MIGRATION.md](docs/MIGRATION.md).
 
 ## Examples: calling the REST API directly
 
-- Open shutter:
-  ```text
-  http://127.0.0.1:5001/set/13103/rollingShutter/up
-  ```
-- Close shutter:
-  ```text
-  http://127.0.0.1:5001/set/13103/rollingShutter/down
-  ```
-- Stop shutter:
-  ```text
-  http://127.0.0.1:5001/set/13103/rollingShutter/stop
-  ```
-- Go to position 50%:
-  ```text
-  http://127.0.0.1:5001/set/13103/position/50
-  ```
-- Get current shutter position:
-  ```text
+Set `REST_API_KEY` in your environment to the value configured as `Rest:ApiKey`:
+
+```bash
+curl -H "Authorization: Bearer ${REST_API_KEY}" \
   http://127.0.0.1:5001/get/13103/position
-  ```
-- Move shutter 1 step down:
-  ```text
-  http://127.0.0.1:5001/set/13103/stepper/down
-  ```
+
+curl -X POST -H "Authorization: Bearer ${REST_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  -d '{"value":"up"}' \
+  http://127.0.0.1:5001/set/13103/rollingShutter
+
+curl -X POST -H "Authorization: Bearer ${REST_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  -d '{"value":"50"}' \
+  http://127.0.0.1:5001/set/13103/position
+```
 
 Other devices can be controlled by using a command or setting a numeric value. Simple devices like a Zigbee switch can be controlled with:
 
-- Turn device on:
-  ```text
-  http://127.0.0.1:5001/set/1323/on
-  ```
-- Turn device off:
-  ```text
-  http://127.0.0.1:5001/set/1323/off
-  ```
+- Turn device on: `POST /set/1323` with body `{"value":"on"}`.
+- Turn device off: `POST /set/1323` with body `{"value":"off"}`.
 - Read state:
   ```text
   http://127.0.0.1:5001/get/1323
@@ -299,9 +278,14 @@ This example creates three parts:
 3. A **Template Cover** that binds (1) and (2) into a real `cover.*` entity
 
 ```yaml
+# Add this to Home Assistant secrets.yaml:
+# rest_api_authorization: "Bearer <REST_API_KEY>"
+
 # 1) Read current position (polling)
 rest:
   - resource: "http://127.0.0.1:5001/get/10433/position"
+    headers:
+      Authorization: !secret rest_api_authorization
     scan_interval: 5
     sensor:
       - name: "Shutter Position Office"
@@ -312,21 +296,37 @@ rest:
 # 2) Control endpoints
 rest_command:
   shutter_up:
-    url: "http://127.0.0.1:5001/set/{{ device_id }}/rollingShutter/up"
-    method: GET
+    url: "http://127.0.0.1:5001/set/{{ device_id }}/rollingShutter"
+    method: POST
+    headers:
+      Authorization: !secret rest_api_authorization
+      Content-Type: application/json
+    payload: '{"value":"up"}'
 
   shutter_down:
-    url: "http://127.0.0.1:5001/set/{{ device_id }}/rollingShutter/down"
-    method: GET
+    url: "http://127.0.0.1:5001/set/{{ device_id }}/rollingShutter"
+    method: POST
+    headers:
+      Authorization: !secret rest_api_authorization
+      Content-Type: application/json
+    payload: '{"value":"down"}'
 
   shutter_stop:
-    url: "http://127.0.0.1:5001/set/{{ device_id }}/rollingShutter/stop"
-    method: GET
+    url: "http://127.0.0.1:5001/set/{{ device_id }}/rollingShutter"
+    method: POST
+    headers:
+      Authorization: !secret rest_api_authorization
+      Content-Type: application/json
+    payload: '{"value":"stop"}'
 
   shutter_set_position:
     # Invert for devices that are opposite of Home Assistant
-    url: "http://127.0.0.1:5001/set/{{ device_id }}/position/{{ 100 - position }}"
-    method: GET
+    url: "http://127.0.0.1:5001/set/{{ device_id }}/position"
+    method: POST
+    headers:
+      Authorization: !secret rest_api_authorization
+      Content-Type: application/json
+    payload: '{"value":"{{ 100 - position }}"}'
 
 # 3) The cover entity
 cover:
@@ -365,6 +365,8 @@ Example configuration:
 # 1) Read state
 rest:
   - resource: "http://127.0.0.1:5001/get/14106"
+    headers:
+      Authorization: !secret rest_api_authorization
     scan_interval: 5
     sensor:
       - name: "Office Light Raw State"
@@ -374,11 +376,19 @@ rest:
 # 2) Control endpoints
 rest_command:
   device_on:
-    url: "http://127.0.0.1:5001/set/{{ device_id }}/on"
-    method: GET
+    url: "http://127.0.0.1:5001/set/{{ device_id }}"
+    method: POST
+    headers:
+      Authorization: !secret rest_api_authorization
+      Content-Type: application/json
+    payload: '{"value":"on"}'
   device_off:
-    url: "http://127.0.0.1:5001/set/{{ device_id }}/off"
-    method: GET
+    url: "http://127.0.0.1:5001/set/{{ device_id }}"
+    method: POST
+    headers:
+      Authorization: !secret rest_api_authorization
+      Content-Type: application/json
+    payload: '{"value":"off"}'
 
 # 3) The switch entity
 switch:
@@ -411,7 +421,7 @@ switch:
 
 DeviceMap is a map of the Smart Friends Id to the HASSIO type/class with optional device specific overrides.
 
-On start up the `deviceMap.json` file in the `DataPath` folder will be loaded. If no file exists then an empty file is created.
+On start up `deviceMap.json` is loaded from `Mqtt:ConfigurationPath` (or `Mqtt:DataPath` for legacy configurations). A missing file leaves MQTT device commands disabled until a mapping is supplied; the bridge does not create or rewrite this configuration file. Persistent cover positions and the retained-topic manifest are stored separately under `Mqtt:DataPath`.
 
 If there is no entry in the deviceMap.json file for a device then it will not be available over MQTT. This is required because mapping a device from the information the Smart Friends Box makes available to a HASSIO device cannot currently be done automatically.
 
@@ -474,7 +484,7 @@ There are currently 2 variables that can be useful for making templates that app
 
 TypeTemplates define templates to apply to all devices types/classes to override the basic default behavior. See https://www.home-assistant.io/docs/mqtt/discovery/
 
-On start up the `typeTemplate.json` file in the `DataPath` folder will be loaded. If no file exists then a file with the below examples will be created.
+On start up `typeTemplate.json` is loaded from `Mqtt:ConfigurationPath` (or `Mqtt:DataPath` for legacy configurations). If it is absent, built-in defaults are used in memory and the bridge does not create or rewrite a configuration file.
 
 TypeTemplates are optional but for proper control of most devices it is probably required. I include the example for the Schellenberg Rolladen because that is all I own. For proper HASSIO integration you will need to do some trial and error and read the [MQTT Discovery documentation](https://www.home-assistant.io/docs/mqtt/discovery/).
 

@@ -1,0 +1,50 @@
+# Migration from the original bridge
+
+This procedure preserves Home Assistant discovery identities and timed-cover position estimates while moving an existing native or container installation to the hardened configuration.
+
+## Before stopping the old service
+
+1. Record the current SmartFriends host, username, MQTT broker, `Mqtt:BaseTopic`, REST consumers and service paths.
+2. Back up `appsettings.json`, the environment/config directory, `deviceMap.json`, `typeTemplate.json`, and the persistent `positions.json` plus `mqtt-state-topics.json` if present.
+3. Keep each `deviceMap.json` `Id`, `Type`, `Class`, `BaseTopic` and Home Assistant discovery prefix unchanged. The unique IDs include `sf_<Id>`; preserving those values preserves Home Assistant entities.
+4. Stop the old bridge before copying files so state files are not copied during an atomic update.
+
+## New directory layout
+
+The hardened native deployment separates:
+
+| Data | Destination |
+| --- | --- |
+| Binaries and bundled public CA | `/opt/smartfriends-bridge/releases/<version>/` |
+| Current and rollback release links | `/opt/smartfriends-bridge/current`, `/opt/smartfriends-bridge/previous` |
+| Environment file, `deviceMap.json`, `typeTemplate.json`, optional private CA | `/etc/smartfriends-bridge/` |
+| `positions.json`, MQTT retained-topic manifest | `/var/lib/smartfriends-bridge/` |
+
+Copy the old `deviceMap.json` and `typeTemplate.json` into `/etc/smartfriends-bridge/`. Copy `positions.json` and `mqtt-state-topics.json` from the old `Mqtt:DataPath` into `/var/lib/smartfriends-bridge/`. Do not edit the cover IDs or position records during the copy. If the old service used another state format, keep the backup; never replace an unreadable new-format position file with an empty file.
+
+Configure the environment file with the existing SmartFriends account, host, API key and broker settings. The old hardcoded example MQTT password must not be reused. Set a new random `Rest__ApiKey` of at least 32 bytes and update Home Assistant or other REST clients to send it in an Authorization header. Keep the REST listener private or behind a TLS reverse proxy.
+
+## REST control migration
+
+Authenticated GET routes for reading state remain available. GET-based actuator commands now return 405 by default. Change REST controls to POST with an Authorization header and body, for example:
+
+```http
+POST /set/6726/position
+Authorization: Bearer <REST_API_KEY>
+Content-Type: application/json
+
+{"value":"50"}
+```
+
+For a short migration window, `Rest__AllowLegacyGetCommands=true` keeps old controls working, but calls must still include the Authorization header. URL tokens can enter proxy access logs and browser history, so disable the option again after clients are updated. `Rest__ReadOnly=true` rejects every state-changing route.
+
+## Verify before switching over
+
+1. Confirm `Rest__ApiKey`, `SmartFriends__Host`, `SmartFriends__Username` and `SmartFriends__Password` are present.
+2. Keep `Mqtt__BaseTopic` and Home Assistant mapping IDs unchanged. Set `Mqtt__ConfigurationPath=/etc/smartfriends-bridge` and `Mqtt__DataPath=/var/lib/smartfriends-bridge`.
+3. Prefer MQTT 5. MQTT 3.1/3.1.1 actuator subscriptions are disabled by default; enabling `Mqtt__AllowMqtt311ActuatorCommands` reintroduces retained-command ambiguity.
+4. Start the new service and verify `/health/live`, `/health/ready`, SmartFriends authentication, retained discovery and representative state reads.
+5. Before requesting a timed intermediate position, check the physical cover and confirm the preserved estimate. A missing or invalid estimate remains unknown/uncertain; correct it only after physically checking the cover.
+6. Keep the previous binary release and backups until REST clients, Home Assistant entity IDs, MQTT state, and cover estimates are verified.
+
+Do not run both bridge versions against the same broker at once: their client IDs are generated independently, but both can publish and control the same mapped devices.

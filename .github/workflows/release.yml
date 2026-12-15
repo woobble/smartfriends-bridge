@@ -1,0 +1,126 @@
+name: Release preparation
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Semantic version without the leading v
+        required: true
+        type: string
+      publish:
+        description: Publish only when this run targets an existing v-prefixed tag
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Build ${{ matrix.rid }} archive
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [linux-x64, linux-arm64]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build self-contained archive
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: ./scripts/package-linux.sh "${{ matrix.rid }}" "$RELEASE_VERSION"
+      - name: Upload archive and checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-${{ matrix.rid }}
+          path: artifacts/goal03/*.tar.gz*
+          if-no-files-found: error
+          retention-days: 30
+
+  validate-container:
+    name: Validate multi-architecture container build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build OCI image index without publishing
+        run: |
+          docker buildx create --use --driver docker-container
+          docker buildx inspect --bootstrap
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --file source/SmartFriends.Host/Dockerfile \
+            --tag smartfriends-bridge:validation \
+            --output type=oci,dest="$RUNNER_TEMP/smartfriends-bridge.oci.tar" \
+            source
+
+  publish:
+    name: Publish authorized tag
+    needs: [native, validate-container]
+    if: ${{ inputs.publish && startsWith(github.ref, 'refs/tags/v') && needs.native.result == 'success' && needs.validate-container.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      attestations: write
+      contents: write
+      id-token: write
+      packages: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download native archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: native-*
+          path: artifacts/goal03
+          merge-multiple: true
+      - name: Verify tag, version and archive checksums
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          test "$RELEASE_TAG" = "v$RELEASE_VERSION"
+          cd artifacts/goal03
+          sha256sum --check smartfriends-bridge-v"$RELEASE_VERSION"-linux-*.tar.gz.sha256
+      - name: Attest native release archives
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: artifacts/goal03/smartfriends-bridge-v${{ inputs.version }}-linux-*.tar.gz
+      - name: Publish multi-architecture GHCR image with SBOM and provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --use --driver docker-container
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --file source/SmartFriends.Host/Dockerfile \
+            --build-arg BUILD_VERSION="$RELEASE_VERSION" \
+            --build-arg VCS_REF="$GITHUB_SHA" \
+            --tag "$image:$RELEASE_VERSION" \
+            --sbom=true \
+            --provenance=mode=max \
+            --push source
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          gh release create "$RELEASE_TAG" \
+            artifacts/goal03/smartfriends-bridge-v"$RELEASE_VERSION"-linux-x64.tar.gz \
+            artifacts/goal03/smartfriends-bridge-v"$RELEASE_VERSION"-linux-x64.tar.gz.sha256 \
+            artifacts/goal03/smartfriends-bridge-v"$RELEASE_VERSION"-linux-arm64.tar.gz \
+            artifacts/goal03/smartfriends-bridge-v"$RELEASE_VERSION"-linux-arm64.tar.gz.sha256 \
+            --verify-tag --title "$RELEASE_TAG" --generate-notes

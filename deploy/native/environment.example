@@ -1,0 +1,24 @@
+# Copy to /etc/smartfriends-bridge/environment and set credentials before starting.
+ASPNETCORE_URLS=http://127.0.0.1:5001
+Rest__Enabled=true
+Rest__ApiKey=
+Rest__ReadOnly=false
+Rest__AllowLegacyGetCommands=false
+SmartFriends__Host=
+SmartFriends__Port=4300
+SmartFriends__Username=
+SmartFriends__Password=
+SmartFriends__CertificateAuthorityPath=
+SmartFriends__ServerCertificateSha256=
+Mqtt__Enabled=false
+Mqtt__ConfigurationPath=/etc/smartfriends-bridge
+Mqtt__DataPath=/var/lib/smartfriends-bridge
+Mqtt__Server=
+Mqtt__Port=1883
+Mqtt__User=
+Mqtt__Password=
+Mqtt__UseSsl=false
+Mqtt__CertificateAuthorityPath=
+Mqtt__ServerCertificateSha256=
+Mqtt__ProtocolVersion=V500
+Mqtt__AllowMqtt311ActuatorCommands=false

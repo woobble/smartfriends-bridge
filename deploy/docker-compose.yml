@@ -1,0 +1,57 @@
+services:
+  smartfriends-bridge:
+    image: ghcr.io/woobble/smartfriends-bridge:${BRIDGE_IMAGE_TAG:-latest}
+    build:
+      context: ../source
+      dockerfile: SmartFriends.Host/Dockerfile
+      args:
+        BUILD_VERSION: ${BRIDGE_VERSION:-0.0.0-local}
+        VCS_REF: ${BRIDGE_REVISION:-unknown}
+    user: "1654:1654"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m,mode=1777
+    ports:
+      - "${BRIDGE_BIND_ADDRESS:-127.0.0.1}:8080:8080"
+    environment:
+      ASPNETCORE_HTTP_PORTS: "8080"
+      Rest__Enabled: "true"
+      Rest__ApiKey: ${REST_API_KEY:?Set REST_API_KEY to a random value of at least 32 bytes}
+      Rest__ReadOnly: ${REST_READ_ONLY:-false}
+      Rest__AllowLegacyGetCommands: "false"
+      SmartFriends__Host: ${SMARTFRIENDS_HOST:?Set SMARTFRIENDS_HOST}
+      SmartFriends__Port: ${SMARTFRIENDS_PORT:-4300}
+      SmartFriends__Username: ${SMARTFRIENDS_USERNAME:?Set SMARTFRIENDS_USERNAME}
+      SmartFriends__Password: ${SMARTFRIENDS_PASSWORD:?Set SMARTFRIENDS_PASSWORD}
+      SmartFriends__CertificateAuthorityPath: ${SMARTFRIENDS_CA_PATH:-}
+      SmartFriends__ServerCertificateSha256: ${SMARTFRIENDS_CERT_SHA256:-}
+      Mqtt__Enabled: ${MQTT_ENABLED:-false}
+      Mqtt__ConfigurationPath: /etc/smartfriends-bridge
+      Mqtt__DataPath: /var/lib/smartfriends-bridge
+      Mqtt__Server: ${MQTT_SERVER:-host.docker.internal}
+      Mqtt__Port: ${MQTT_PORT:-1883}
+      Mqtt__User: ${MQTT_USERNAME:-}
+      Mqtt__Password: ${MQTT_PASSWORD:-}
+      Mqtt__UseSsl: ${MQTT_TLS:-false}
+      Mqtt__CertificateAuthorityPath: ${MQTT_CA_PATH:-}
+      Mqtt__ServerCertificateSha256: ${MQTT_CERT_SHA256:-}
+      Mqtt__ProtocolVersion: ${MQTT_PROTOCOL_VERSION:-V500}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - smartfriends-config:/etc/smartfriends-bridge
+      - smartfriends-data:/var/lib/smartfriends-bridge
+    restart: on-failure:5
+    healthcheck:
+      test: ["CMD", "dotnet", "SmartFriends.Host.dll", "--health-check"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+
+volumes:
+  smartfriends-config:
+  smartfriends-data:

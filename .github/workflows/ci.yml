@@ -15,29 +15,89 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up .NET 10
-        uses: actions/setup-dotnet@v6
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 10.0.x
 
       - name: Restore dependencies
         run: dotnet restore source/SmartFriends.slnx
 
+      - name: Verify formatting
+        run: dotnet format source/SmartFriends.slnx --verify-no-changes --no-restore
+
       - name: Build Release
         run: dotnet build source/SmartFriends.slnx --configuration Release --no-restore
 
-      - name: Run unit tests
-        run: |
-          dotnet test tests/SmartFriends.Api.Tests/SmartFriends.Api.Tests.csproj --configuration Release --no-build --no-restore
-          dotnet test tests/SmartFriends.Mqtt.Tests/SmartFriends.Mqtt.Tests.csproj --configuration Release --no-build --no-restore
-
-      - name: Run integration tests
-        run: dotnet test tests/SmartFriends.Integration.Tests/SmartFriends.Integration.Tests.csproj --configuration Release --no-build --no-restore
+      - name: Run complete test suite
+        run: dotnet test source/SmartFriends.slnx --configuration Release --no-build --no-restore
 
       - name: Audit NuGet dependencies
-        run: dotnet list source/SmartFriends.slnx package --vulnerable --include-transitive
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet list source/SmartFriends.slnx package --vulnerable --include-transitive | tee "$RUNNER_TEMP/nuget-audit.txt"
+          if grep -Eq 'has the following vulnerable packages|Severity: (Critical|High|Moderate|Low)' "$RUNNER_TEMP/nuget-audit.txt"; then
+            echo 'NuGet vulnerability audit reported vulnerable packages.' >&2
+            exit 1
+          fi
 
-      - name: Verify formatting
-        run: dotnet format source/SmartFriends.slnx --verify-no-changes --no-restore
+      - name: Validate native Linux publishes
+        run: |
+          ./scripts/package-linux.sh linux-x64 0.0.0-ci
+          ./scripts/package-linux.sh linux-arm64 0.0.0-ci
+          (cd artifacts/goal03 && sha256sum --check smartfriends-bridge-v0.0.0-ci-linux-*.tar.gz.sha256)
+
+      - name: Validate multi-architecture Docker image
+        run: |
+          docker buildx create --use
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --file source/SmartFriends.Host/Dockerfile \
+            --tag smartfriends-bridge:ci \
+            --output type=oci,dest="$RUNNER_TEMP/smartfriends-bridge.oci.tar" \
+            source
+
+      - name: Smoke-test AMD64 Docker image
+        run: |
+          docker build --platform linux/amd64 \
+            --file source/SmartFriends.Host/Dockerfile \
+            --tag smartfriends-bridge:ci-amd64 source
+          docker run --detach --rm --name smartfriends-bridge-ci \
+            -e Rest__Enabled=false -e ASPNETCORE_HTTP_PORTS=8080 \
+            -e SmartFriends__Host=127.0.0.1 \
+            -e SmartFriends__Username=smoke -e SmartFriends__Password=smoke \
+            -p 127.0.0.1:18080:8080 smartfriends-bridge:ci-amd64
+          trap 'docker stop smartfriends-bridge-ci >/dev/null 2>&1 || true' EXIT
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:18080/health/live; then exit 0; fi
+            sleep 1
+          done
+          docker logs smartfriends-bridge-ci
+          exit 1
+
+  codeql:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          languages: csharp
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+      - name: Analyze
+        uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          category: /language:csharp
