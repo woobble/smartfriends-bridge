@@ -454,8 +454,8 @@ public sealed class MqttLifecycleIntegrationTests
             Server = IPAddress.Loopback.ToString(),
             Port = broker.Port,
             ProtocolVersion = "V500",
-            ReconnectMinimumSeconds = 1,
-            ReconnectMaximumSeconds = 1
+            ReconnectMinimumSeconds = 2,
+            ReconnectMaximumSeconds = 2
         };
         var mqttOptions = Options.Create(mqttConfig);
         var mqttLogs = new System.Collections.Concurrent.ConcurrentQueue<string>();
@@ -502,7 +502,6 @@ public sealed class MqttLifecycleIntegrationTests
             await broker.StopAsync();
             await ReadConnectionStateAsync(connectionChanges.Reader, expected: false, cancellationToken);
             await broker.RestartAsync();
-            await ReadConnectionStateAsync(connectionChanges.Reader, expected: true, cancellationToken);
 
             using var activeObserver = await ConnectObserverAsync(broker.Port, "timed-active-reconnect", cancellationToken);
             var activeMessages = Channel.CreateUnbounded<ReceivedMessage>();
@@ -513,6 +512,7 @@ public sealed class MqttLifecycleIntegrationTests
                 return Task.CompletedTask;
             };
             await SubscribeAsync(activeObserver, cancellationToken);
+            await ReadConnectionStateAsync(connectionChanges.Reader, expected: true, cancellationToken);
             var activeCollector = new MessageCollector(activeMessages.Reader);
             Assert.Equal("opening", (await activeCollector.ReadAsync("bridge/sf_100/timed/state", cancellationToken, "opening")).Payload);
             var activePosition = double.Parse((await activeCollector.ReadAsync("bridge/sf_100/timed/position", cancellationToken,
@@ -550,7 +550,6 @@ public sealed class MqttLifecycleIntegrationTests
             var commandCountAfterMove = sessionClient.SentCommands.OfType<SetDeviceValue>().Count();
 
             await broker.RestartAsync();
-            await ReadConnectionStateAsync(connectionChanges.Reader, expected: true, cancellationToken);
             using var completedObserver = await ConnectObserverAsync(broker.Port, "timed-completed-reconnect", cancellationToken);
             var completedMessages = Channel.CreateUnbounded<ReceivedMessage>();
             completedObserver.ApplicationMessageReceivedAsync += args =>
@@ -560,11 +559,13 @@ public sealed class MqttLifecycleIntegrationTests
                 return Task.CompletedTask;
             };
             await SubscribeAsync(completedObserver, cancellationToken);
+            await ReadConnectionStateAsync(connectionChanges.Reader, expected: true, cancellationToken);
             var completedCollector = new MessageCollector(completedMessages.Reader);
             try
             {
                 Assert.Equal("closed", (await completedCollector.ReadAsync("bridge/sf_100/timed/state", cancellationToken, "closed")).Payload);
                 Assert.Equal("0.0", (await completedCollector.ReadAsync("bridge/sf_100/timed/position", cancellationToken, "0.0")).Payload);
+                Assert.Equal("online", (await completedCollector.ReadAsync("bridge/bridge/state", cancellationToken, "online")).Payload);
             }
             catch (Exception exception)
             {
@@ -576,6 +577,22 @@ public sealed class MqttLifecycleIntegrationTests
             }
             Assert.Equal(commandCountAfterMove, sessionClient.SentCommands.OfType<SetDeviceValue>().Count());
 
+            using var retainedObserver = await ConnectObserverAsync(broker.Port, "timed-retained-reconnect", cancellationToken);
+            var retainedMessages = Channel.CreateUnbounded<ReceivedMessage>();
+            retainedObserver.ApplicationMessageReceivedAsync += args =>
+            {
+                retainedMessages.Writer.TryWrite(new ReceivedMessage(args.ApplicationMessage.Topic,
+                    Encoding.UTF8.GetString(args.ApplicationMessage.Payload.ToArray()), args.ApplicationMessage.Retain));
+                return Task.CompletedTask;
+            };
+            await SubscribeAsync(retainedObserver, cancellationToken);
+            var retainedCollector = new MessageCollector(retainedMessages.Reader);
+            var retainedState = await retainedCollector.ReadAsync("bridge/sf_100/timed/state", cancellationToken, "closed");
+            var retainedPosition = await retainedCollector.ReadAsync("bridge/sf_100/timed/position", cancellationToken, "0.0");
+            Assert.True(retainedState.Retained);
+            Assert.True(retainedPosition.Retained);
+
+            await retainedObserver.DisconnectAsync(new MqttClientDisconnectOptions(), cancellationToken);
             await completedObserver.DisconnectAsync(new MqttClientDisconnectOptions(), cancellationToken);
         }
         finally
