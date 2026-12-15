@@ -14,6 +14,9 @@ using SmartFriends.Covers.Models;
 using SmartFriends.Mqtt.Models;
 using System.Globalization;
 using System.Buffers;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Net.Security;
 using System.Text;
 
 namespace SmartFriends.Mqtt;
@@ -40,6 +43,10 @@ public sealed class MqttClient : IAsyncDisposable
     private readonly MqttClientFactory _mqttFactory = new();
     private readonly DeviceMap[] _deviceMap;
     private readonly string? _stateTopicManifestPath;
+    private readonly HashSet<int> _authorizedDeviceIds = [];
+    private readonly X509Certificate2Collection _mqttTrustChain = [];
+    private readonly byte[]? _serverCertificatePin;
+    private readonly string _configurationPath;
     private readonly SemaphoreSlim _publishSemaphore = new(1, 1);
     private readonly SemaphoreSlim _closeSemaphore = new(1, 1);
     private readonly object _lifecycleLock = new();
@@ -72,6 +79,9 @@ public sealed class MqttClient : IAsyncDisposable
         _typeTemplateEngine = templateEngine;
         _coverService = coverService;
         _baseTopic = _mqttConfig.BaseTopic.TrimEnd('/');
+        _configurationPath = string.IsNullOrWhiteSpace(_mqttConfig.ConfigurationPath)
+            ? _mqttConfig.DataPath
+            : Path.GetFullPath(_mqttConfig.ConfigurationPath, AppContext.BaseDirectory);
 
         if (!_mqttConfig.Enabled)
         {
@@ -86,10 +96,24 @@ public sealed class MqttClient : IAsyncDisposable
         }
 
         if (!string.IsNullOrWhiteSpace(_mqttConfig.DataPath)) Directory.CreateDirectory(_mqttConfig.DataPath);
-        _deviceMap = LoadDeviceMap(Path.Combine(_mqttConfig.DataPath, DeviceMapFile));
+        _deviceMap = LoadDeviceMap(Path.Combine(_configurationPath, DeviceMapFile));
+        _authorizedDeviceIds.UnionWith(_deviceMap.Select(x => x.Id));
         _stateTopicManifestPath = Path.Combine(_mqttConfig.DataPath, StateTopicManifestFile);
         _knownStateTopics.UnionWith(LoadStateTopicManifest(_stateTopicManifestPath));
         _logger.LogInformation("Loaded {DeviceCount} devices to map.", _deviceMap.Length);
+
+        if (_mqttConfig.UseSsl && !string.IsNullOrWhiteSpace(_mqttConfig.CertificateAuthorityPath))
+        {
+            var caPath = Path.GetFullPath(_mqttConfig.CertificateAuthorityPath, AppContext.BaseDirectory);
+            try { _mqttTrustChain.Add(X509CertificateLoader.LoadCertificateFromFile(caPath)); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or CryptographicException)
+            {
+                throw new InvalidOperationException($"Unable to load the configured MQTT certificate authority from '{caPath}'.", exception);
+            }
+        }
+
+        if (_mqttConfig.UseSsl && !string.IsNullOrWhiteSpace(_mqttConfig.ServerCertificateSha256))
+            _serverCertificatePin = ParseCertificatePin(_mqttConfig.ServerCertificateSha256);
     }
 
     private DeviceMap[] LoadDeviceMap(string path)
@@ -98,8 +122,25 @@ public sealed class MqttClient : IAsyncDisposable
         {
             try
             {
-                return (JsonConvert.DeserializeObject<DeviceMap[]>(File.ReadAllText(path)) ?? [])
-                    .Where(x => x != null && x.Id > 0 && !string.IsNullOrWhiteSpace(x.Type))
+                if (new FileInfo(path).Length > 1024 * 1024)
+                    throw new InvalidDataException("deviceMap.json exceeds the 1 MiB configuration limit.");
+                var maps = JsonConvert.DeserializeObject<DeviceMap[]>(File.ReadAllText(path)) ?? [];
+                foreach (var map in maps)
+                {
+                    if (map == null) continue;
+                    if (map.Id <= 0 || !IsValidTopicLevel(map.Type)
+                        || (map.Class != null && !IsValidTopicLevel(map.Class)))
+                    {
+                        _logger.LogWarning("Ignored an MQTT device mapping with an invalid ID, type, or class.");
+                        continue;
+                    }
+
+                    map.Parameters ??= new Dictionary<string, object>();
+                }
+
+                return maps
+                    .Where(x => x != null && x.Id > 0 && IsValidTopicLevel(x.Type)
+                        && (x.Class == null || IsValidTopicLevel(x.Class)))
                     .GroupBy(x => x.Id)
                     .Select(x => x.First())
                     .ToArray();
@@ -111,7 +152,7 @@ public sealed class MqttClient : IAsyncDisposable
             }
         }
 
-        File.WriteAllText(path, $"[{Environment.NewLine}{Environment.NewLine}]");
+        _logger.LogInformation("No MQTT device map was found at {Path}; MQTT device commands remain disabled until a map is configured.", path);
         return [];
     }
 
@@ -274,14 +315,52 @@ public sealed class MqttClient : IAsyncDisposable
             .WithWillQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
             .WithTlsOptions(x =>
             {
-                x.UseTls(_mqttConfig.UseSsl)
-                    .WithIgnoreCertificateChainErrors()
-                    .WithIgnoreCertificateRevocationErrors()
-                    .WithAllowUntrustedCertificates();
+                x.UseTls(_mqttConfig.UseSsl);
+                if (!_mqttConfig.UseSsl) return;
+                if (_mqttTrustChain.Count > 0) x.WithTrustChain(_mqttTrustChain);
+                x.WithCertificateValidationHandler(ValidateServerCertificate);
             });
 
         if (!string.IsNullOrEmpty(_mqttConfig.User)) options = options.WithCredentials(_mqttConfig.User, _mqttConfig.Password);
         return options;
+    }
+
+    private bool ValidateServerCertificate(MqttClientCertificateValidationEventArgs args)
+    {
+        if (args.Certificate is not X509Certificate2 certificate)
+        {
+            _logger.LogError("MQTT TLS validation failed for {Server}: no X.509 server certificate was presented.", _mqttConfig.Server);
+            return false;
+        }
+
+        if (args.SslPolicyErrors != SslPolicyErrors.None)
+        {
+            _logger.LogError("MQTT TLS validation failed for {Server}: {Errors}.", _mqttConfig.Server, args.SslPolicyErrors);
+            return false;
+        }
+
+        if (_serverCertificatePin == null) return true;
+
+        var actualPin = certificate.GetCertHash(HashAlgorithmName.SHA256);
+        var matches = CryptographicOperations.FixedTimeEquals(_serverCertificatePin, actualPin);
+        if (!matches)
+            _logger.LogError("MQTT TLS validation failed for {Server}: the server certificate SHA-256 pin did not match.", _mqttConfig.Server);
+        return matches;
+    }
+
+    private static byte[] ParseCertificatePin(string value)
+    {
+        var normalized = value.Replace(":", string.Empty, StringComparison.Ordinal).Trim();
+        byte[] pin;
+        try { pin = Convert.FromHexString(normalized); }
+        catch (FormatException exception)
+        {
+            throw new InvalidOperationException("Mqtt:ServerCertificateSha256 must be a SHA-256 hex fingerprint.", exception);
+        }
+
+        if (pin.Length != 32)
+            throw new InvalidOperationException("Mqtt:ServerCertificateSha256 must contain exactly 32 bytes of SHA-256 hex.");
+        return pin;
     }
 
     private async Task SubscribeAsync(IMqttClient client, CancellationToken cancellationToken)
@@ -290,29 +369,39 @@ public sealed class MqttClient : IAsyncDisposable
             && Enum.TryParse<MqttProtocolVersion>(_mqttConfig.ProtocolVersion, ignoreCase: true, out var result)
                 ? result
                 : MqttProtocolVersion.V500;
-        var commandRoot = new MqttTopicFilterBuilder()
-            .WithTopic($"{_baseTopic}/+/set")
-            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce);
-        var commandSubdevice = new MqttTopicFilterBuilder()
-            .WithTopic($"{_baseTopic}/+/+/set")
-            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce);
         var birth = new MqttTopicFilterBuilder()
             .WithTopic("homeassistant/status")
             .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce);
 
         if (protocolVersion == MqttProtocolVersion.V500)
         {
-            commandRoot.WithRetainAsPublished();
-            commandSubdevice.WithRetainAsPublished();
             birth.WithRetainAsPublished();
         }
 
-        var options = _mqttFactory.CreateSubscribeOptionsBuilder()
-            .WithTopicFilter(commandRoot.Build())
-            .WithTopicFilter(commandSubdevice.Build())
-            .WithTopicFilter(birth.Build())
-            .Build();
-        await client.SubscribeAsync(options, cancellationToken);
+        var options = _mqttFactory.CreateSubscribeOptionsBuilder().WithTopicFilter(birth.Build());
+        var acceptActuatorCommands = protocolVersion == MqttProtocolVersion.V500 || _mqttConfig.AllowMqtt311ActuatorCommands;
+        if (!acceptActuatorCommands && _authorizedDeviceIds.Count > 0)
+            _logger.LogWarning("MQTT {ProtocolVersion} cannot distinguish live retained commands from fresh commands; actuator command subscriptions are disabled. Set Mqtt:AllowMqtt311ActuatorCommands=true to opt in despite this retained-command risk.", protocolVersion);
+        var deviceIds = acceptActuatorCommands ? _authorizedDeviceIds.Order().ToArray() : Array.Empty<int>();
+        foreach (var deviceId in deviceIds)
+        {
+            var commandRoot = new MqttTopicFilterBuilder()
+                .WithTopic($"{_baseTopic}/{IdPrefix}{deviceId}/set")
+                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce);
+            var commandSubdevice = new MqttTopicFilterBuilder()
+                .WithTopic($"{_baseTopic}/{IdPrefix}{deviceId}/+/set")
+                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce);
+            if (protocolVersion == MqttProtocolVersion.V500)
+            {
+                commandRoot.WithRetainAsPublished();
+                commandSubdevice.WithRetainAsPublished();
+            }
+
+            options.WithTopicFilter(commandRoot.Build()).WithTopicFilter(commandSubdevice.Build());
+        }
+
+        var subscribeOptions = options.Build();
+        await client.SubscribeAsync(subscribeOptions, cancellationToken);
     }
 
     public void MarkStateRevision(long revision)
@@ -402,6 +491,12 @@ public sealed class MqttClient : IAsyncDisposable
 
                 foreach (var subdevice in device.Devices.OrderBy(x => x.Key, StringComparer.Ordinal))
                 {
+                    if (!IsValidTopicLevel(subdevice.Key))
+                    {
+                        _logger.LogWarning("Skipped a SmartFriends subdevice with an invalid MQTT topic component for mapped device {DeviceId}.", device.Id);
+                        continue;
+                    }
+
                     var subdeviceTopic = $"{_baseTopic}/{deviceId}/{subdevice.Key}";
                     currentStateTopics.Add(subdeviceTopic);
                     if (!await PublishStateAsync(subdeviceTopic, subdevice.Value.CurrentValue, revision, cancellationToken)) return false;
@@ -469,6 +564,8 @@ public sealed class MqttClient : IAsyncDisposable
 
         try
         {
+            if (new FileInfo(path).Length > 1024 * 1024)
+                throw new InvalidDataException("The MQTT state topic manifest exceeds the 1 MiB limit.");
             return (JsonConvert.DeserializeObject<string[]>(File.ReadAllText(path)) ?? [])
                 .Where(topic => !string.IsNullOrWhiteSpace(topic)
                     && topic.StartsWith($"{_baseTopic}/", StringComparison.Ordinal)
@@ -640,7 +737,7 @@ public sealed class MqttClient : IAsyncDisposable
 
     private async Task<bool> PublishStateAsync(string topic, FuzzyValue? value, long revision, CancellationToken cancellationToken)
     {
-        _logger.LogDebug("Publishing mapped state to {Topic}: {Value}", topic, value?.Value);
+        _logger.LogDebug("Publishing mapped state to {Topic}.", topic);
         var payload = value?.Value == null ? [] : MakePayload(value);
         return await PublishAsync(topic, payload, "text/plain", retain: true, revision, cancellationToken);
     }
@@ -707,10 +804,23 @@ public sealed class MqttClient : IAsyncDisposable
     {
         if (!ReferenceEquals(source, Volatile.Read(ref _client))) return;
         var topic = args.ApplicationMessage.Topic;
+        if (topic.Length > 256)
+        {
+            _logger.LogWarning("Rejected MQTT message with an oversized topic.");
+            return;
+        }
+
+        var payloadSequence = args.ApplicationMessage.Payload;
+        if (payloadSequence.Length > 1024)
+        {
+            _logger.LogWarning("Rejected an oversized MQTT message on {Topic}.", topic);
+            return;
+        }
+        var payloadBytes = payloadSequence.ToArray();
 
         if (string.Equals(topic, "homeassistant/status", StringComparison.Ordinal))
         {
-            if (string.Equals(Encoding.UTF8.GetString(args.ApplicationMessage.Payload.ToArray()), "online", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(Encoding.UTF8.GetString(payloadBytes), "online", StringComparison.OrdinalIgnoreCase))
             {
                 _logger.LogInformation("Home Assistant published its online birth message.");
                 RaiseHomeAssistantBirth();
@@ -730,7 +840,12 @@ public sealed class MqttClient : IAsyncDisposable
             return;
         }
 
-        byte[] payloadBytes = args.ApplicationMessage.Payload.ToArray();
+        if (!_authorizedDeviceIds.Contains(deviceId))
+        {
+            _logger.LogWarning("Rejected MQTT command for unconfigured device {DeviceId}.", deviceId);
+            return;
+        }
+
         if (payloadBytes.Length == 0 || payloadBytes.Length > 1024)
         {
             _logger.LogWarning("Rejected an empty or oversized MQTT command on {Topic}.", topic);
@@ -782,8 +897,8 @@ public sealed class MqttClient : IAsyncDisposable
         if (!topic.StartsWith(prefix, StringComparison.Ordinal)) return false;
 
         var parts = topic[prefix.Length..].Split('/');
-        if (parts.Length is not (2 or 3) || !string.Equals(parts[^1], "set", StringComparison.OrdinalIgnoreCase)) return false;
-        if (!parts[0].StartsWith(IdPrefix, StringComparison.OrdinalIgnoreCase)
+        if (parts.Length is not (2 or 3) || !string.Equals(parts[^1], "set", StringComparison.Ordinal)) return false;
+        if (!parts[0].StartsWith(IdPrefix, StringComparison.Ordinal)
             || !int.TryParse(parts[0][IdPrefix.Length..], NumberStyles.None, CultureInfo.InvariantCulture, out deviceId)
             || deviceId <= 0)
         {
@@ -792,12 +907,20 @@ public sealed class MqttClient : IAsyncDisposable
 
         if (parts.Length == 3)
         {
-            if (string.IsNullOrWhiteSpace(parts[1]) || parts[1].Contains('+') || parts[1].Contains('#')) return false;
+            if (!IsValidTopicLevel(parts[1])) return false;
             kind = parts[1];
         }
 
         return true;
     }
+
+    internal static bool IsValidTopicLevel(string? value) =>
+        !string.IsNullOrWhiteSpace(value)
+        && value.Length <= 128
+        && !value.Contains('/')
+        && !value.Contains('+')
+        && !value.Contains('#')
+        && !value.Any(char.IsControl);
 
     private void SetConnected(bool connected)
     {
@@ -924,10 +1047,12 @@ public sealed class MqttClient : IAsyncDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         await Close();
+        foreach (var certificate in _mqttTrustChain) certificate.Dispose();
         lock (_lifecycleLock)
         {
             if (_lifecycleTask == null) _publishSemaphore.Dispose();
         }
+        foreach (var certificate in _mqttTrustChain) certificate.Dispose();
         _closeSemaphore.Dispose();
         GC.SuppressFinalize(this);
     }

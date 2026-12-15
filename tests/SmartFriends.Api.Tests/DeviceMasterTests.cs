@@ -51,4 +51,36 @@ public sealed class DeviceMasterTests
         Assert.Equal("On", snapshot.State?.Value);
         Assert.Equal(1, snapshot.Devices["switch"].Commands!["On"]);
     }
+
+    [Fact]
+    public void GetAnalogCommand_EnforcesDeclaredRangeAndStep()
+    {
+        var master = CreateMaster(new DeviceType { Kind = "dimmer", Min = 10, Max = 90, Step = 5 });
+
+        Assert.Equal(35, master.GetAnalogCommand("dimmer", 35)?.Value);
+        Assert.Null(master.GetAnalogCommand("dimmer", 9));
+        Assert.Null(master.GetAnalogCommand("dimmer", 95));
+        Assert.Null(master.GetAnalogCommand("dimmer", 32));
+    }
+
+    [Fact]
+    public void GetHsvCommand_RejectsOutOfRangeColorComponents()
+    {
+        var master = CreateMaster(new DeviceType { Kind = "color" });
+
+        Assert.NotNull(master.GetHsvCommand("color", new HsvValue { H = 360, S = 100, V = 0 }));
+        Assert.Null(master.GetHsvCommand("color", new HsvValue { H = 361, S = 50, V = 50 }));
+        Assert.Null(master.GetHsvCommand("color", new HsvValue { H = 120, S = -1, V = 50 }));
+        Assert.Null(master.GetHsvCommand("color", new HsvValue { H = 120, S = 50, V = 101 }));
+    }
+
+    private static DeviceMaster CreateMaster(DeviceType type) => new(42, null,
+    [
+        new DeviceInfo
+        {
+            DeviceId = 42,
+            DeviceName = "Test",
+            Definition = new DeviceDefinition { DeviceType = type }
+        }
+    ]);
 }

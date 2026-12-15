@@ -34,13 +34,13 @@ public sealed class SmartFriendsMessageReaderTests
     }
 
     [Fact]
-    public async Task ReadFramesAsync_SkipsEmptyLinesAndRejectsInvalidUtf8()
+    public async Task ReadFramesAsync_SkipsEmptyLinesAndInvalidUtf8Frames()
     {
         await using var validStream = new MemoryStream(Encoding.UTF8.GetBytes("\n\r\n{}\n"));
         Assert.Equal(["{}"], await ReadAllAsync(validStream));
 
-        await using var invalidStream = new MemoryStream([0xff, (byte)'\n']);
-        await Assert.ThrowsAsync<InvalidDataException>(() => ReadAllAsync(invalidStream));
+        await using var invalidStream = new MemoryStream([0xff, (byte)'\n', (byte)'{', (byte)'}', (byte)'\n']);
+        Assert.Equal(["{}"], await ReadAllAsync(invalidStream));
     }
 
     private static async Task<List<string>> ReadAllAsync(Stream stream)

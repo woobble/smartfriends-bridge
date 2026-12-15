@@ -16,6 +16,21 @@ namespace SmartFriends.Api.Tests;
 public sealed class SmartFriendsClientIntegrationTests
 {
     [Fact]
+    public void Deserialize_IgnoresUnexpectedClrTypeMetadata()
+    {
+        DeserializationProbeMessage.Instances = 0;
+        var typeName = typeof(DeserializationProbeMessage).AssemblyQualifiedName;
+        var json = $$"""{"$type":"{{typeName}}","response":{"value":"safe"},"responseCode":0}""";
+        var client = new Client(new Configuration(), NullLogger<Client>.Instance);
+
+        var message = client.Deserialize<Message>(json);
+
+        Assert.Equal(0, DeserializationProbeMessage.Instances);
+        Assert.Equal(typeof(Message), message?.GetType());
+        Assert.Equal("safe", message?.Response.Value<string>("value"));
+    }
+
+    [Fact]
     public async Task Client_ConnectionFailureReturnsOffline()
     {
         await using var client = new Client(new Configuration
@@ -63,7 +78,13 @@ public sealed class SmartFriendsClientIntegrationTests
             var response = """
                 {"response":{"currentTimestamp":11},"responseCode":0}
                 """;
-            await stream.WriteAsync(Encoding.UTF8.GetBytes($"{push}\n{response}\n"), token);
+            var malformed = """
+                {"response":null,"responseCode":-1}
+                """;
+            var malformedDeviceValue = """
+                {"response":{"value":1},"responseCode":0,"responseMessage":"newDeviceValue"}
+                """;
+            await stream.WriteAsync(Encoding.UTF8.GetBytes($"not json\n{malformed}\n{malformedDeviceValue}\n{push}\n{response}\n"), token);
             var secondRefresh = JObject.Parse((await reader.ReadLineAsync(token))!);
             Assert.Equal("getAllNewInfos", secondRefresh.Value<string>("command"));
             Assert.Equal("session-1", secondRefresh.Value<string>("sessionID"));
@@ -280,4 +301,11 @@ public sealed class SmartFriendsClientIntegrationTests
             _stopping.Dispose();
         }
     }
+}
+
+public sealed class DeserializationProbeMessage : Message
+{
+    public static int Instances;
+
+    public DeserializationProbeMessage() => Interlocked.Increment(ref Instances);
 }

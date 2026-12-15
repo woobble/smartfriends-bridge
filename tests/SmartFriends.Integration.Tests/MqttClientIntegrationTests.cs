@@ -22,6 +22,76 @@ namespace SmartFriends.Integration.Tests;
 public sealed class MqttClientIntegrationTests
 {
     [Fact]
+    public void MqttClient_ValidatesTopicLevelsUsedForMappedDevicesAndSubdevices()
+    {
+        Assert.True(BridgeMqttClient.IsValidTopicLevel("cover"));
+        Assert.True(BridgeMqttClient.IsValidTopicLevel("binary_sensor"));
+        foreach (var value in new string?[] { null, "", "   ", "rolling/shutter", "switch+", "switch#", "invalid\nkind" })
+            Assert.False(BridgeMqttClient.IsValidTopicLevel(value));
+        Assert.False(BridgeMqttClient.IsValidTopicLevel(new string('x', 129)));
+    }
+
+    [Fact]
+    public async Task InvalidDeviceMapTopicComponentsDoNotAuthorizeMqttCommands()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await using var broker = await IsolatedBroker.StartAsync();
+        var dataPath = CreateDataDirectory();
+        try
+        {
+            File.WriteAllText(Path.Combine(dataPath, BridgeMqttClient.DeviceMapFile), """
+                [{"Id":100,"Type":"bad/type"},{"Id":101,"Type":"switch","Class":"bad/#"}]
+                """);
+            var options = Options.Create(new MqttConfiguration
+            {
+                Enabled = true,
+                DataPath = dataPath,
+                BaseTopic = "bridge",
+                Server = IPAddress.Loopback.ToString(),
+                Port = broker.Port,
+                ProtocolVersion = "V500"
+            });
+            var bridge = new BridgeMqttClient(options, NullLogger<BridgeMqttClient>.Instance,
+                new SmartFriends.Mqtt.TypeTemplateEngine(options));
+            await using var bridgeLifetime = bridge;
+            var connected = NewSignal();
+            var commandReceived = NewSignal();
+            bridge.ConnectionStateChanged += (_, state) =>
+            {
+                if (state) connected.TrySetResult();
+            };
+            bridge.RelayAction = (_, _, _) =>
+            {
+                commandReceived.TrySetResult();
+                return Task.FromResult(true);
+            };
+            await bridge.Start(cancellationToken);
+            await connected.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+
+            using var publisher = new MqttClientFactory().CreateMqttClient();
+            await publisher.ConnectAsync(new MqttClientOptionsBuilder()
+                .WithTcpServer(IPAddress.Loopback.ToString(), broker.Port)
+                .WithClientId($"invalid-map-publisher-{Guid.NewGuid():N}")
+                .Build(), cancellationToken);
+            foreach (var deviceId in new[] { 100, 101 })
+            {
+                await publisher.PublishAsync(new MqttApplicationMessageBuilder()
+                    .WithTopic($"bridge/sf_{deviceId}/set")
+                    .WithPayload("on")
+                    .Build(), cancellationToken);
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(250), cancellationToken);
+            Assert.False(commandReceived.Task.IsCompleted);
+            await publisher.DisconnectAsync(new MqttClientDisconnectOptions(), cancellationToken);
+        }
+        finally
+        {
+            Directory.Delete(dataPath, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task BrokerInitiallyUnavailableAndGracefulShutdownPublishExpectedLifecycle()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
@@ -557,7 +627,7 @@ public sealed class MqttClientIntegrationTests
                 .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
                 .Build(), cancellationToken);
 
-            var bridge = CreateBridge(broker.Port, dataPath, "V311");
+            var bridge = CreateBridge(broker.Port, dataPath, "V311", allowMqtt311ActuatorCommands: true);
             await using var bridgeLifetime = bridge;
             var connected = NewSignal();
             var calls = new ConcurrentQueue<string>();
@@ -719,7 +789,11 @@ public sealed class MqttClientIntegrationTests
         }
     }
 
-    private static BridgeMqttClient CreateBridge(int port, string dataPath, string protocolVersion = "V500")
+    private static BridgeMqttClient CreateBridge(
+        int port,
+        string dataPath,
+        string protocolVersion = "V500",
+        bool allowMqtt311ActuatorCommands = false)
     {
         File.WriteAllText(Path.Combine(dataPath, BridgeMqttClient.DeviceMapFile), """
             [{"Id":100,"Type":"switch"}]
@@ -731,7 +805,8 @@ public sealed class MqttClientIntegrationTests
             BaseTopic = "bridge",
             Server = IPAddress.Loopback.ToString(),
             Port = port,
-            ProtocolVersion = protocolVersion
+            ProtocolVersion = protocolVersion,
+            AllowMqtt311ActuatorCommands = allowMqtt311ActuatorCommands
         };
         var options = Options.Create(configuration);
         var templates = new SmartFriends.Mqtt.TypeTemplateEngine(options);

@@ -78,12 +78,24 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
         string dataPath,
         ILogger<TimedCoverCoordinator> logger,
         TimeProvider? timeProvider = null)
+        : this(session, stateStore, configurationLoader, dataPath, dataPath, logger, timeProvider)
+    {
+    }
+
+    public TimedCoverCoordinator(
+        ISmartFriendsCoverSession session,
+        PositionStateStore stateStore,
+        CoverConfigurationLoader configurationLoader,
+        string configurationPath,
+        string dataPath,
+        ILogger<TimedCoverCoordinator> logger,
+        TimeProvider? timeProvider = null)
     {
         _session = session;
         _stateStore = stateStore;
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
-        _configurations = configurationLoader.Load(dataPath);
+        _configurations = configurationLoader.Load(configurationPath);
 
         foreach (var configuration in _configurations.Values.Where(x => x.IsValidTimed))
             _runtimes.Add(configuration.DeviceId, new Runtime(configuration.TimedSettings!)

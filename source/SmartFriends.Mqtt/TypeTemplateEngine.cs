@@ -34,11 +34,10 @@ public class TypeTemplateEngine
             _baseTopic = string.Empty;
             return;
         }
-        if (!string.IsNullOrWhiteSpace(mqttConfig.Value.DataPath))
-        {
-            Directory.CreateDirectory(mqttConfig.Value.DataPath);
-        }
-        _templates = LoadTemplates(Path.Combine(mqttConfig.Value.DataPath, TypeTemplateFile));
+        var configurationPath = string.IsNullOrWhiteSpace(mqttConfig.Value.ConfigurationPath)
+            ? mqttConfig.Value.DataPath
+            : Path.GetFullPath(mqttConfig.Value.ConfigurationPath, AppContext.BaseDirectory);
+        _templates = LoadTemplates(Path.Combine(configurationPath, TypeTemplateFile));
         _baseTopic = mqttConfig.Value.BaseTopic;
     }
 
@@ -46,6 +45,8 @@ public class TypeTemplateEngine
     {
         if (File.Exists(path))
         {
+            if (new FileInfo(path).Length > 1024 * 1024)
+                throw new InvalidDataException("typeTemplate.json exceeds the 1 MiB configuration limit.");
             var templates = JsonConvert.DeserializeObject<TypeTemplate[]>(File.ReadAllText(path));
             if (templates == null) return [];
 
@@ -64,7 +65,6 @@ public class TypeTemplateEngine
                 coverTemplate.Parameters["state_stopped"] = "Stop";
                 coverTemplate.Parameters["state_opening"] = "Up";
                 coverTemplate.Parameters["state_closing"] = "Down";
-                File.WriteAllText(path, templates.Serialize());
             }
             return templates.Where(x => x != null).ToArray();
         }
@@ -103,7 +103,6 @@ public class TypeTemplateEngine
                 }
             }
         };
-        File.WriteAllText(path, template.Serialize());
         return template;
     }
 

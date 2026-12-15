@@ -4,6 +4,7 @@ using SmartFriends.Api.Models;
 using SmartFriends.Api.Models.Commands;
 using SmartFriends.Covers.Contracts;
 using SmartFriends.Covers.Models;
+using SmartFriends.Host.Models;
 using System.Net;
 using System.Globalization;
 using System.Text.RegularExpressions;
@@ -111,33 +112,54 @@ public class SmartFriendsController : ControllerBase
         await Response.Body.WriteAsync(image.Image.Data, cancellationToken);
     }
 
-    [HttpGet("{id}/{kind}/{value?}")]
-    public async Task<bool> Set(int id, string? kind, string? value, CancellationToken cancellationToken = default)
+    [HttpPost("~/set/{id:int}/{kind?}")]
+    public async Task<ActionResult<bool>> SetPost(int id, string? kind, [FromBody] SetDeviceValueRequest request, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(request.Value) || request.Value.Length > 128)
+        {
+            return BadRequest("Value must contain between 1 and 128 characters.");
+        }
+
+        return Ok(await SetValueAsync(id, kind, request.Value, cancellationToken));
+    }
+
+    [HttpGet("~/set/{id}/{kind}/{value?}")]
+    public Task<bool> Set(int id, string? kind, string? value, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(value))
         {
-            value = kind!;
+            value = kind;
             kind = null;
         }
 
-        _logger.LogInformation("Set: {DeviceId}: {Value}", id, value);
+        return SetValueAsync(id, kind, value ?? string.Empty, cancellationToken);
+    }
+
+    private async Task<bool> SetValueAsync(int id, string? kind, string value, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(value) || value.Length > 128) return false;
+        value = value.Trim();
 
         if (_covers.IsManaged(id))
             return await _covers.HandleCommandAsync(id, kind, value, cancellationToken);
 
-        var values = Regex.Split(value, "[^\\d]+");
-        if (values.Length == 3)
+        var hsvMatch = Regex.Match(value, @"^\s*(\d+)[^0-9]+(\d+)[^0-9]+(\d+)\s*$", RegexOptions.CultureInvariant);
+        if (hsvMatch.Success
+            && int.TryParse(hsvMatch.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var hue)
+            && int.TryParse(hsvMatch.Groups[2].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var saturation)
+            && int.TryParse(hsvMatch.Groups[3].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var brightness)
+            && hue is >= 0 and <= 360 && saturation is >= 0 and <= 100 && brightness is >= 0 and <= 100)
         {
             var hsv = new HsvValue
             {
-                H = int.Parse(values[0]),
-                S = int.Parse(values[1]),
-                V = int.Parse(values[2])
+                H = hue,
+                S = saturation,
+                V = brightness
             };
             return await _session.SetDeviceValue(id, kind, hsv, cancellationToken);
         }
 
-        if (int.TryParse(value, out var intValue))
+        if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var intValue))
         {
             return await _session.SetDeviceValue(id, kind, intValue, cancellationToken);
         }

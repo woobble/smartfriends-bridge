@@ -9,6 +9,7 @@ using SmartFriends.Api.Protocol;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
@@ -132,7 +133,7 @@ public class Client : IClient, IAsyncDisposable
         }
     }
 
-    private async Task AuthenticateAsync(SslStream stream, CancellationToken cancellationToken)
+    internal async Task AuthenticateAsync(SslStream stream, CancellationToken cancellationToken)
     {
         if (_tlsOptionsFactory != null)
         {
@@ -140,26 +141,83 @@ public class Client : IClient, IAsyncDisposable
             return;
         }
 
-        using var rootCertificate = X509CertificateLoader.LoadCertificateFromFile(
-            Path.Combine(AppContext.BaseDirectory, "CA.pem"));
-        var chainPolicy = new X509ChainPolicy
+        var caPath = string.IsNullOrWhiteSpace(_configuration.CertificateAuthorityPath)
+            ? Path.Combine(AppContext.BaseDirectory, "CA.pem")
+            : Path.GetFullPath(_configuration.CertificateAuthorityPath, AppContext.BaseDirectory);
+        try
         {
-            TrustMode = X509ChainTrustMode.CustomRootTrust,
-            RevocationMode = X509RevocationMode.NoCheck
-        };
-        chainPolicy.CustomTrustStore.Add(rootCertificate);
+            using var rootCertificate = X509CertificateLoader.LoadCertificateFromFile(caPath);
+            var chainPolicy = new X509ChainPolicy
+            {
+                TrustMode = X509ChainTrustMode.CustomRootTrust,
+                RevocationMode = X509RevocationMode.NoCheck
+            };
+            chainPolicy.CustomTrustStore.Add(rootCertificate);
 
-        await stream.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            var options = new SslClientAuthenticationOptions
+            {
+                TargetHost = _configuration.Host,
+                EnabledSslProtocols = SslProtocols.Tls12,
+                CertificateChainPolicy = chainPolicy
+            };
+            if (!string.IsNullOrWhiteSpace(_configuration.ServerCertificateSha256))
+            {
+                var expectedPin = ParseCertificatePin(_configuration.ServerCertificateSha256);
+                options.RemoteCertificateValidationCallback = (_, certificate, _, errors) =>
+                {
+                    if (errors != SslPolicyErrors.None)
+                    {
+                        _logger.LogError("SmartFriends TLS validation failed for {Host}: {Errors}.", _configuration.Host, errors);
+                        return false;
+                    }
+
+                    if (certificate is not X509Certificate2 certificate2)
+                    {
+                        _logger.LogError("SmartFriends TLS validation failed for {Host}: the server did not present an X.509 certificate.", _configuration.Host);
+                        return false;
+                    }
+
+                    var actualPin = certificate2.GetCertHash(HashAlgorithmName.SHA256);
+                    var matches = CryptographicOperations.FixedTimeEquals(expectedPin, actualPin);
+                    if (!matches)
+                        _logger.LogError("SmartFriends TLS validation failed for {Host}: the server certificate SHA-256 pin did not match.", _configuration.Host);
+                    return matches;
+                };
+            }
+
+            await stream.AuthenticateAsClientAsync(options, cancellationToken);
+        }
+        catch (AuthenticationException exception)
         {
-            TargetHost = _configuration.Host,
-            EnabledSslProtocols = SslProtocols.Tls12,
-            CertificateChainPolicy = chainPolicy
-        }, cancellationToken);
+            _logger.LogError(exception,
+                "SmartFriends TLS certificate validation failed for {Host}. Check the hostname, trusted CA file {CaPath}, certificate validity, and optional SHA-256 pin.",
+                _configuration.Host, caPath);
+            throw;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or CryptographicException)
+        {
+            _logger.LogError(exception, "Unable to load the SmartFriends trusted CA certificate from {CaPath}.", caPath);
+            throw;
+        }
+    }
+
+    private static byte[] ParseCertificatePin(string value)
+    {
+        var normalized = value.Replace(":", string.Empty, StringComparison.Ordinal).Trim();
+        byte[] pin;
+        try { pin = Convert.FromHexString(normalized); }
+        catch (FormatException exception)
+        {
+            throw new InvalidOperationException("SmartFriends:ServerCertificateSha256 must be a SHA-256 hex fingerprint.", exception);
+        }
+
+        if (pin.Length != 32)
+            throw new InvalidOperationException("SmartFriends:ServerCertificateSha256 must contain exactly 32 bytes of SHA-256 hex.");
+        return pin;
     }
 
     private async Task<GatewayInfo?> StartSession(CancellationToken cancellationToken)
     {
-        _logger.LogInformation("Logging in as {Username}", _configuration.Username);
         SaltInfo? salt = null;
         await SendAndReceiveCommand<SaltInfo>(new Hello(_configuration.Username), value => salt = value,
             timeout: Math.Clamp(_configuration.ResponseTimeoutMilliseconds, 1, 300_000), cancellationToken: cancellationToken);
@@ -312,7 +370,7 @@ public class Client : IClient, IAsyncDisposable
         using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetimeToken);
         lock (_stateLock) command.SessionId = _deviceInfo?.SessionId;
         var json = Serialize(command);
-        _logger.LogDebug("Send: {Command}", json.TrimEnd());
+        _logger.LogDebug("Sending SmartFriends command {CommandName}.", command.Command);
 
         await _writeSemaphore.WaitAsync(operation.Token);
         try
@@ -346,11 +404,23 @@ public class Client : IClient, IAsyncDisposable
                 var message = Deserialize<Message>(frame);
                 if (message == null)
                 {
-                    _logger.LogWarning("Received malformed SmartFriends JSON frame: {Frame}", frame);
+                    _logger.LogWarning("Received a malformed SmartFriends JSON frame; the frame was discarded.");
+                    continue;
+                }
+                if (message.Response is null)
+                {
+                    _logger.LogWarning("Received a SmartFriends protocol message without an object response; the frame was discarded.");
                     continue;
                 }
 
-                HandleMessage(message);
+                try
+                {
+                    HandleMessage(message);
+                }
+                catch (Exception exception) when (exception is JsonException or FormatException or InvalidCastException or ArgumentException)
+                {
+                    _logger.LogWarning(exception, "Discarded a malformed SmartFriends protocol message without closing the connection.");
+                }
             }
 
             if (!cancellationToken.IsCancellationRequested)
@@ -387,7 +457,20 @@ public class Client : IClient, IAsyncDisposable
         {
             case "newDeviceValue":
                 var deviceValue = message.Response.ToObject<DeviceValue>();
-                if (deviceValue != null) RaiseDeviceUpdated(deviceValue);
+                if (deviceValue == null || deviceValue.DeviceId <= 0 || deviceValue.MasterDeviceId < 0 || deviceValue.Value == null)
+                {
+                    _logger.LogWarning("Discarded a malformed SmartFriends device value with invalid identifiers or value shape.");
+                    break;
+                }
+
+                if (deviceValue.Value.Value is HsvValue hsv
+                    && (hsv.H is < 0 or > 360 || hsv.S is < 0 or > 100 || hsv.V is < 0 or > 100))
+                {
+                    _logger.LogWarning("Discarded a malformed SmartFriends HSV device value.");
+                    break;
+                }
+
+                RaiseDeviceUpdated(deviceValue);
                 break;
             case "newSwitchingSequenceInfo":
                 _logger.LogInformation("Received switch sequence info {SequenceId}, next activation {Time}",
@@ -398,7 +481,7 @@ public class Client : IClient, IAsyncDisposable
                     message.Response["switchingSequenceID"], message.Response["status"]);
                 break;
             case "newDeviceInfo":
-                _logger.LogInformation("Received new device info: {DeviceInfo}", message.Response);
+                _logger.LogInformation("Received a SmartFriends device information update.");
                 break;
             default:
                 RaiseMessageReceived(message);
@@ -430,19 +513,20 @@ public class Client : IClient, IAsyncDisposable
         }
     }
 
-    private T? Deserialize<T>(string input)
+    internal T? Deserialize<T>(string input)
     {
         try
         {
             return JsonConvert.DeserializeObject<T>(input, new JsonSerializerSettings
             {
-                TypeNameHandling = TypeNameHandling.Objects,
+                TypeNameHandling = TypeNameHandling.None,
+                MaxDepth = 64,
                 Converters = [new BooleanNumberConverter(), new TextOptionArrayConverter(), new HasHsvValueConverter(), new HsvValueConverter()]
             });
         }
         catch (Exception exception)
         {
-            _logger.LogError(exception, "Unable to parse SmartFriends message.");
+            _logger.LogWarning(exception, "Unable to parse a SmartFriends protocol message.");
             return default;
         }
     }

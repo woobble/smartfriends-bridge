@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using SmartFriends.Covers.Models;
+using System.Text;
 
 namespace SmartFriends.Covers.Persistence;
 
@@ -42,6 +43,8 @@ public sealed class PositionStateStore
             JObject document;
             try
             {
+                if (new FileInfo(_path).Length > 4 * 1024 * 1024)
+                    throw new InvalidDataException("The persisted position state exceeds the 4 MiB limit.");
                 document = JObject.Parse(await File.ReadAllTextAsync(_path, cancellationToken));
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
@@ -189,7 +192,12 @@ public sealed class PositionStateStore
     private async Task WriteAtomicAsync(CancellationToken cancellationToken)
     {
         var directory = Path.GetDirectoryName(Path.GetFullPath(_path));
-        if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+        if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
+        {
+            Directory.CreateDirectory(directory);
+            if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+                File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
 
         var devices = new JObject();
         foreach (var entry in _devices.OrderBy(x => x.Key))
@@ -222,7 +230,21 @@ public sealed class PositionStateStore
         var temporaryPath = $"{_path}.{Guid.NewGuid():N}.tmp";
         try
         {
-            await File.WriteAllTextAsync(temporaryPath, document.ToString(Formatting.Indented), cancellationToken);
+            var fileOptions = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+                Options = FileOptions.Asynchronous
+            };
+            if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+                fileOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            await using (var stream = new FileStream(temporaryPath, fileOptions))
+            {
+                var contents = Encoding.UTF8.GetBytes(document.ToString(Formatting.Indented));
+                await stream.WriteAsync(contents, cancellationToken);
+                await stream.FlushAsync(cancellationToken);
+            }
             cancellationToken.ThrowIfCancellationRequested();
             File.Move(temporaryPath, _path, overwrite: true);
         }
@@ -242,7 +264,17 @@ public sealed class PositionStateStore
         if (!File.Exists(_path)) return;
         var backupPath = $"{_path}.unreadable-{DateTimeOffset.UtcNow:yyyyMMddTHHmmssfffZ}-{Guid.NewGuid():N}.bak";
         await using var source = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, useAsync: true);
-        await using var destination = new FileStream(backupPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, useAsync: true);
+        var backupOptions = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+            BufferSize = 4096,
+            Options = FileOptions.Asynchronous
+        };
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+            backupOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        await using var destination = new FileStream(backupPath, backupOptions);
         await source.CopyToAsync(destination, cancellationToken);
         await destination.FlushAsync(cancellationToken);
         _logger.LogWarning("Preserved the unreadable timed cover position file as {BackupPath} before an explicit operator action replaced it.", backupPath);

@@ -26,6 +26,8 @@ public sealed class CoverConfigurationLoader
         JArray entries;
         try
         {
+            if (new FileInfo(path).Length > 1024 * 1024)
+                throw new InvalidDataException("deviceMap.json exceeds the 1 MiB configuration limit.");
             entries = JArray.Parse(File.ReadAllText(path));
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)

@@ -152,6 +152,14 @@ public class DeviceMaster
         kind ??= Kind;
         if (kind == null || !Devices.TryGetValue(kind, out var device)) return null;
 
+        if (device.Min is int minimum && value < minimum) return null;
+        if (device.Max is int maximum && value > maximum) return null;
+        if (device.Step is int step && step > 0)
+        {
+            var origin = device.Min ?? 0;
+            if ((value % step - (long)origin % step) % step != 0) return null;
+        }
+
         return new SetDeviceValue(device.Id, value);
     }
 
@@ -165,10 +173,14 @@ public class DeviceMaster
 
     public SetDeviceHsvValue? GetHsvCommand(string? kind, HsvValue value)
     {
+        ArgumentNullException.ThrowIfNull(value);
         kind ??= Kind;
-        if (kind == null || !Devices.ContainsKey(kind)) return null;
+        if (kind == null || !Devices.TryGetValue(kind, out var device)
+            || value.H is < 0 or > 360
+            || value.S is < 0 or > 100
+            || value.V is < 0 or > 100) return null;
 
-        return new SetDeviceHsvValue(Devices[kind].Id, value);
+        return new SetDeviceHsvValue(device.Id, value);
     }
 
     public ObjectAction? GetActionCommand(string? kind, ObjectActionEnum action)

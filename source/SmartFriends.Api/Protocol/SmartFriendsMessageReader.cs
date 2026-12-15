@@ -52,9 +52,11 @@ internal static class SmartFriendsMessageReader
                     {
                         message = StrictUtf8.GetString(frame.ToArray());
                     }
-                    catch (DecoderFallbackException exception)
+                    catch (DecoderFallbackException)
                     {
-                        throw new InvalidDataException("A SmartFriends message contained invalid UTF-8.", exception);
+                        // The newline is a safe recovery point; discard only this malformed frame.
+                        frame.Clear();
+                        continue;
                     }
 
                     yield return message;
