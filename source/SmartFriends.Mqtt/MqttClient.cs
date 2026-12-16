@@ -668,6 +668,8 @@ public sealed class MqttClient : IAsyncDisposable
         var attributes = new JObject
         {
             ["position_tracking_mode"] = "timed",
+            ["position_model"] = state.PositionModel,
+            ["travel_coordinate_ambiguous"] = state.TravelCoordinateAmbiguous,
             ["position_confidence"] = ToSnakeCase(state.Confidence.ToString()),
             ["calibration_status"] = state.Diagnostic?.StartsWith("Endstop calibration", StringComparison.OrdinalIgnoreCase) == true
                 ? "in_progress"

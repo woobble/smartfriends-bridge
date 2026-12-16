@@ -208,6 +208,9 @@ public sealed class PositionStateStore
                 ["Confidence"] = entry.Value.Confidence.ToString(),
                 ["Movement"] = entry.Value.Motion.ToString(),
                 ["TargetPosition"] = entry.Value.TargetPosition == null ? JValue.CreateNull() : new JValue(entry.Value.TargetPosition.Value),
+                ["TravelCoordinate"] = entry.Value.TravelCoordinate == null ? JValue.CreateNull() : new JValue(entry.Value.TravelCoordinate.Value),
+                ["TravelCoordinateDirection"] = entry.Value.TravelCoordinateDirection?.ToString(),
+                ["TravelCoordinateAmbiguous"] = entry.Value.TravelCoordinateAmbiguous,
                 ["LastPositionCorrection"] = entry.Value.LastPositionCorrection == null ? JValue.CreateNull() : new JValue(entry.Value.LastPositionCorrection.Value),
                 ["LastEndstopCalibration"] = entry.Value.LastEndstopCalibration == null ? JValue.CreateNull() : new JValue(entry.Value.LastEndstopCalibration.Value),
                 ["LastUpdated"] = entry.Value.LastUpdated
@@ -306,6 +309,32 @@ public sealed class PositionStateStore
         }
         else return false;
 
+        double? travelCoordinate;
+        if (value["TravelCoordinate"] == null || value["TravelCoordinate"]!.Type == JTokenType.Null)
+        {
+            travelCoordinate = null;
+        }
+        else if (IsFiniteNumber(value["TravelCoordinate"]!, out var parsedCoordinate) && parsedCoordinate is >= 0 and <= 1)
+        {
+            travelCoordinate = parsedCoordinate;
+        }
+        else return false;
+
+        CoverMotionState? travelCoordinateDirection = null;
+        if (value["TravelCoordinateDirection"] is { Type: not JTokenType.Null } directionToken)
+        {
+            if (directionToken.Type != JTokenType.String
+                || !Enum.TryParse(directionToken.Value<string>(), ignoreCase: true, out CoverMotionState parsedDirection)
+                || parsedDirection is not (CoverMotionState.Opening or CoverMotionState.Closing)) return false;
+            travelCoordinateDirection = parsedDirection;
+        }
+
+        var travelCoordinateAmbiguous = false;
+        if (value["TravelCoordinateAmbiguous"] != null
+            && (value["TravelCoordinateAmbiguous"]!.Type != JTokenType.Boolean
+                || !bool.TryParse(value["TravelCoordinateAmbiguous"]!.Value<string>(), out travelCoordinateAmbiguous))) return false;
+        if ((travelCoordinate == null) != (travelCoordinateDirection == null)) return false;
+
         if (!Enum.TryParse(value.Value<string>("Movement"), ignoreCase: true, out CoverMotionState motion)
             || !Enum.IsDefined(motion)
             || !Enum.TryParse(value.Value<string>("Confidence"), ignoreCase: true, out CoverPositionConfidence confidence)
@@ -331,7 +360,7 @@ public sealed class PositionStateStore
             CoverMotionState.Unknown => position == null && target == null && confidence == CoverPositionConfidence.Unknown,
             CoverMotionState.Opening or CoverMotionState.Closing => target != null
                 && ((position == null && confidence == CoverPositionConfidence.Unknown)
-                    || (position != null && confidence == CoverPositionConfidence.Estimated)),
+                    || (position != null && confidence is CoverPositionConfidence.Estimated or CoverPositionConfidence.Uncertain)),
             CoverMotionState.Open => position == 100 && target == null
                 && (confidence is CoverPositionConfidence.Estimated or CoverPositionConfidence.ManuallyCorrected),
             CoverMotionState.Closed => position == 0 && target == null
@@ -343,7 +372,8 @@ public sealed class PositionStateStore
         };
         if (!consistent) return false;
 
-        state = new PersistedCoverState(position, motion, confidence, target, lastCorrection, lastEndstopCalibration, lastUpdated);
+        state = new PersistedCoverState(position, motion, confidence, target, lastCorrection, lastEndstopCalibration,
+            lastUpdated, travelCoordinate, travelCoordinateDirection, travelCoordinateAmbiguous);
         return true;
     }
 

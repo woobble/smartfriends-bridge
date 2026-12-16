@@ -1,8 +1,11 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using SmartFriends.Covers.Models;
+using SmartFriends.Covers.Positioning;
 
 namespace SmartFriends.Covers.Configuration;
 
@@ -14,6 +17,7 @@ public sealed class CoverConfigurationLoader
     private const int MinimumUpdateIntervalMilliseconds = 100;
     private const int MaximumUpdateIntervalMilliseconds = 60_000;
     private const int MaximumLatencyMilliseconds = 60_000;
+    private const int MaximumCalibrationPoints = TimedCoverPositionModel.MaximumCalibrationPoints;
 
     private readonly ILogger _logger;
 
@@ -113,9 +117,12 @@ public sealed class CoverConfigurationLoader
         {
             if (settings.Property("OpenStartDelayMilliseconds", StringComparison.OrdinalIgnoreCase) != null
                 || settings.Property("CloseStartDelayMilliseconds", StringComparison.OrdinalIgnoreCase) != null
-                || settings.Property("StopDelayMilliseconds", StringComparison.OrdinalIgnoreCase) != null)
+                || settings.Property("StopDelayMilliseconds", StringComparison.OrdinalIgnoreCase) != null
+                || settings.Property("PositionModel", StringComparison.OrdinalIgnoreCase) != null
+                || settings.Property("OpeningCurve", StringComparison.OrdinalIgnoreCase) != null
+                || settings.Property("ClosingCurve", StringComparison.OrdinalIgnoreCase) != null)
             {
-                return Invalid(deviceId, $"Device {deviceId}: start and Stop latency settings are supported only when PositionTracking.Mode='Timed'.");
+                return Invalid(deviceId, $"Device {deviceId}: latency and position model settings are supported only when PositionTracking.Mode='Timed'.");
             }
             return endpointStrategy.Value == CoverEndpointStrategy.HardwareEndstop
                 ? Invalid(deviceId, $"Device {deviceId}: PositionTracking.EndpointStrategy='HardwareEndstop' requires PositionTracking.Mode='Timed'.")
@@ -129,15 +136,20 @@ public sealed class CoverConfigurationLoader
         var openStartDelay = ReadOptionalInteger(settings, "OpenStartDelayMilliseconds", 0, deviceId);
         var closeStartDelay = ReadOptionalInteger(settings, "CloseStartDelayMilliseconds", 0, deviceId);
         var stopDelay = ReadOptionalInteger(settings, "StopDelayMilliseconds", 0, deviceId);
+        var positionModel = ReadPositionModel(settings, deviceId);
+        var openingCurve = ReadCurve(settings, "OpeningCurve", CoverMotionState.Opening, deviceId);
+        var closingCurve = ReadCurve(settings, "ClosingCurve", CoverMotionState.Closing, deviceId);
         var error = open.Error ?? close.Error ?? margin.Error ?? interval.Error
             ?? openStartDelay.Error ?? closeStartDelay.Error ?? stopDelay.Error
+            ?? positionModel.Error ?? openingCurve.Error ?? closingCurve.Error
             ?? ValidateRange(open.Value, "OpenDurationSeconds", 0, MaximumTravelDurationSeconds, deviceId)
             ?? ValidateRange(close.Value, "CloseDurationSeconds", 0, MaximumTravelDurationSeconds, deviceId)
             ?? ValidateNonNegativeRange(margin.Value, "EndstopMarginSeconds", MaximumEndstopMarginSeconds, deviceId)
             ?? ValidateInterval(interval.Value, deviceId)
             ?? ValidateLatency(openStartDelay.Value, "OpenStartDelayMilliseconds", deviceId)
             ?? ValidateLatency(closeStartDelay.Value, "CloseStartDelayMilliseconds", deviceId)
-            ?? ValidateLatency(stopDelay.Value, "StopDelayMilliseconds", deviceId);
+            ?? ValidateLatency(stopDelay.Value, "StopDelayMilliseconds", deviceId)
+            ?? ValidatePositionModelSettings(settings, positionModel.Value, openingCurve.Value, closingCurve.Value, deviceId);
 
         if (error != null) return Invalid(deviceId, error);
 
@@ -162,6 +174,13 @@ public sealed class CoverConfigurationLoader
                 closeStartDelay.Value!.Value.ToString(CultureInfo.InvariantCulture),
                 stopDelay.Value!.Value.ToString(CultureInfo.InvariantCulture));
         }
+        if (positionModel.Value == CoverPositionModelKind.PiecewiseLinear)
+        {
+            fingerprint = string.Join('|', fingerprint,
+                "PositionModel", "PiecewiseLinear",
+                "Opening", FormatCurve(openingCurve.Value!),
+                "Closing", FormatCurve(closingCurve.Value!));
+        }
         var timedSettings = new TimedCoverSettings(
             deviceId,
             open.Value.Value,
@@ -172,7 +191,14 @@ public sealed class CoverConfigurationLoader
             openStartDelay.Value!.Value,
             closeStartDelay.Value!.Value,
             stopDelay.Value!.Value,
-            fingerprint);
+            fingerprint)
+        {
+            PositionModel = positionModel.Value,
+            OpeningCurve = openingCurve.Value ?? Array.Empty<PositionCurvePoint>(),
+            ClosingCurve = closingCurve.Value ?? Array.Empty<PositionCurvePoint>(),
+            CalibrationFingerprint = CreateCalibrationFingerprint(positionModel.Value,
+                open.Value.Value, close.Value.Value, openingCurve.Value, closingCurve.Value)
+        };
         return new CoverDeviceConfiguration(deviceId, mode, timedSettings, fingerprint, null);
     }
 
@@ -242,6 +268,151 @@ public sealed class CoverConfigurationLoader
 
         return (strategy, null);
     }
+
+    private static (CoverPositionModelKind Value, string? Error) ReadPositionModel(JObject settings, int deviceId)
+    {
+        var token = GetPropertyValue(settings, "PositionModel");
+        if (token == null) return (CoverPositionModelKind.Linear, null);
+        if (token.Type == JTokenType.String)
+        {
+            var value = token.Value<string>();
+            if (string.Equals(value, "Linear", StringComparison.OrdinalIgnoreCase))
+                return (CoverPositionModelKind.Linear, null);
+            if (string.Equals(value, "PiecewiseLinear", StringComparison.OrdinalIgnoreCase))
+                return (CoverPositionModelKind.PiecewiseLinear, null);
+        }
+
+        return (CoverPositionModelKind.Linear,
+            $"Device {deviceId}: PositionTracking.PositionModel must be 'Linear' or 'PiecewiseLinear'.");
+    }
+
+    private static (IReadOnlyList<PositionCurvePoint>? Value, string? Error) ReadCurve(
+        JObject settings,
+        string key,
+        CoverMotionState direction,
+        int deviceId)
+    {
+        var token = GetPropertyValue(settings, key);
+        if (token == null) return (null, null);
+        if (token is not JArray array)
+            return (null, $"Device {deviceId}: PositionTracking.{key} must be an array of calibration point objects.");
+        if (array.Count is < 2 or > MaximumCalibrationPoints)
+            return (null, $"Device {deviceId}: PositionTracking.{key} must contain 2 to {MaximumCalibrationPoints} points.");
+
+        var points = new List<PositionCurvePoint>(array.Count);
+        for (var index = 0; index < array.Count; index++)
+        {
+            if (array[index] is not JObject point)
+                return (null, $"Device {deviceId}: PositionTracking.{key}[{index}] must be an object with TimePercent and PositionPercent.");
+            var time = ReadPointNumber(point, "TimePercent", key, index, deviceId);
+            var position = ReadPointNumber(point, "PositionPercent", key, index, deviceId);
+            if (time.Error != null || position.Error != null)
+                return (null, time.Error ?? position.Error);
+            points.Add(new PositionCurvePoint(time.Value!.Value, position.Value!.Value));
+        }
+
+        var validationError = ValidateCurve(points, key, direction, deviceId);
+        return validationError == null ? (points, null) : (null, validationError);
+    }
+
+    private static (double? Value, string? Error) ReadPointNumber(
+        JObject point,
+        string key,
+        string curve,
+        int index,
+        int deviceId)
+    {
+        var token = GetPropertyValue(point, key);
+        if (token?.Type is not (JTokenType.Integer or JTokenType.Float))
+            return (null, $"Device {deviceId}: PositionTracking.{curve}[{index}].{key} must be a finite JSON number.");
+        double value;
+        try { value = token.Value<double>(); }
+        catch (OverflowException)
+        {
+            return (null, $"Device {deviceId}: PositionTracking.{curve}[{index}].{key} must be finite.");
+        }
+        return double.IsFinite(value)
+            ? (value, null)
+            : (null, $"Device {deviceId}: PositionTracking.{curve}[{index}].{key} must be finite.");
+    }
+
+    private static string? ValidatePositionModelSettings(
+        JObject settings,
+        CoverPositionModelKind model,
+        IReadOnlyList<PositionCurvePoint>? openingCurve,
+        IReadOnlyList<PositionCurvePoint>? closingCurve,
+        int deviceId)
+    {
+        var hasOpening = GetPropertyValue(settings, "OpeningCurve") != null;
+        var hasClosing = GetPropertyValue(settings, "ClosingCurve") != null;
+        if (model == CoverPositionModelKind.PiecewiseLinear)
+        {
+            if (!hasOpening || openingCurve == null)
+                return $"Device {deviceId}: PositionTracking.OpeningCurve is required when PositionModel is 'PiecewiseLinear'.";
+            if (!hasClosing || closingCurve == null)
+                return $"Device {deviceId}: PositionTracking.ClosingCurve is required when PositionModel is 'PiecewiseLinear'.";
+            return null;
+        }
+
+        return hasOpening || hasClosing
+            ? $"Device {deviceId}: PositionTracking.OpeningCurve and ClosingCurve require PositionModel='PiecewiseLinear'."
+            : null;
+    }
+
+    private static string? ValidateCurve(
+        IReadOnlyList<PositionCurvePoint> curve,
+        string key,
+        CoverMotionState direction,
+        int deviceId)
+    {
+        var expectedStart = direction == CoverMotionState.Opening ? 0d : 100d;
+        var expectedEnd = direction == CoverMotionState.Opening ? 100d : 0d;
+        if (curve[0].TimePercent != 0 || curve[0].PositionPercent != expectedStart)
+            return $"Device {deviceId}: PositionTracking.{key} must begin at (TimePercent: 0, PositionPercent: {expectedStart.ToString(CultureInfo.InvariantCulture)}).";
+        if (curve[^1].TimePercent != 100 || curve[^1].PositionPercent != expectedEnd)
+            return $"Device {deviceId}: PositionTracking.{key} must end at (TimePercent: 100, PositionPercent: {expectedEnd.ToString(CultureInfo.InvariantCulture)}).";
+
+        for (var index = 0; index < curve.Count; index++)
+        {
+            var point = curve[index];
+            if (point.TimePercent is < 0 or > 100)
+                return $"Device {deviceId}: PositionTracking.{key}[{index}].TimePercent must be between 0 and 100.";
+            if (point.PositionPercent is < 0 or > 100)
+                return $"Device {deviceId}: PositionTracking.{key}[{index}].PositionPercent must be between 0 and 100.";
+            if (index == 0) continue;
+            var previous = curve[index - 1];
+            if (point.TimePercent <= previous.TimePercent)
+                return $"Device {deviceId}: PositionTracking.{key} TimePercent values must be strictly increasing with no duplicates.";
+            if (direction == CoverMotionState.Opening
+                    ? point.PositionPercent < previous.PositionPercent
+                    : point.PositionPercent > previous.PositionPercent)
+                return $"Device {deviceId}: PositionTracking.{key} PositionPercent values must be monotonic in the {(direction == CoverMotionState.Opening ? "opening" : "closing")} direction; flat segments are allowed.";
+        }
+        return null;
+    }
+
+    private static string FormatCurve(IReadOnlyList<PositionCurvePoint> points) =>
+        string.Join(';', points.Select(point =>
+            $"{point.TimePercent.ToString("R", CultureInfo.InvariantCulture)},{point.PositionPercent.ToString("R", CultureInfo.InvariantCulture)}"));
+
+    private static string CreateCalibrationFingerprint(
+        CoverPositionModelKind model,
+        double openDuration,
+        double closeDuration,
+        IReadOnlyList<PositionCurvePoint>? openingCurve,
+        IReadOnlyList<PositionCurvePoint>? closingCurve)
+    {
+        var material = string.Join('|', model.ToString(),
+            openDuration.ToString("R", CultureInfo.InvariantCulture),
+            closeDuration.ToString("R", CultureInfo.InvariantCulture),
+            model == CoverPositionModelKind.PiecewiseLinear ? FormatCurve(openingCurve!) : string.Empty,
+            model == CoverPositionModelKind.PiecewiseLinear ? FormatCurve(closingCurve!) : string.Empty);
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(material));
+        return $"sha256:{Convert.ToHexString(hash).ToLowerInvariant()}";
+    }
+
+    private static JToken? GetPropertyValue(JObject source, string key) =>
+        source.Properties().FirstOrDefault(property => string.Equals(property.Name, key, StringComparison.OrdinalIgnoreCase))?.Value;
 
     private static string? ValidateRange(double? value, string key, double exclusiveMinimum, double maximum, int deviceId)
     {

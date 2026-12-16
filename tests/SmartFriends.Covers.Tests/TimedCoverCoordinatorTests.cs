@@ -40,6 +40,299 @@ public sealed class TimedCoverCoordinatorTests
     }
 
     [Fact]
+    public async Task PiecewiseLinearIntermediateMoveUsesInverseCurveForEstimationAndStopDeadline()
+    {
+        using var directory = new TemporaryDirectory();
+        WritePiecewiseMap(directory.Path, 100, 10, 12,
+            [new(0, 0), new(50, 20), new(75, 60), new(100, 100)],
+            [new(0, 100), new(25, 80), new(50, 40), new(100, 0)]);
+        var time = new ManualTimeProvider();
+        var session = new FakeCoverSession([100]);
+        await using var coordinator = CreateCoordinator(directory.Path, session, time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.True(await coordinator.CorrectPositionAsync(100, 0, TestContext.Current.CancellationToken));
+
+        Assert.True(await coordinator.HandleCommandAsync(100, "position", "20", TestContext.Current.CancellationToken));
+        Assert.Equal(50, coordinator.GetState(100)!.TargetTravelCoordinatePercent);
+        time.Advance(TimeSpan.FromSeconds(2.5));
+        Assert.Equal(10, coordinator.GetState(100)!.Position!.Value, precision: 6);
+        time.Advance(TimeSpan.FromSeconds(2.5));
+        await WaitUntilAsync(() => session.Commands.Any(x => x.Command == "Stop"));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Stopped);
+
+        Assert.Equal(20, coordinator.GetState(100)!.Position);
+        Assert.Equal(["Up", "Stop"], session.Commands.Select(x => x.Command).ToArray());
+    }
+
+    [Fact]
+    public async Task ClosingMovementUsesItsIndependentCurveAndTravelDuration()
+    {
+        using var directory = new TemporaryDirectory();
+        WritePiecewiseMap(directory.Path, 100, 10, 12,
+            [new(0, 0), new(50, 20), new(75, 60), new(100, 100)],
+            [new(0, 100), new(25, 80), new(50, 40), new(100, 0)]);
+        var time = new ManualTimeProvider();
+        var session = new FakeCoverSession([100]);
+        await using var coordinator = CreateCoordinator(directory.Path, session, time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.True(await coordinator.CorrectPositionAsync(100, 100, TestContext.Current.CancellationToken));
+
+        Assert.True(await coordinator.HandleCommandAsync(100, "position", "80", TestContext.Current.CancellationToken));
+        Assert.Equal(25, coordinator.GetState(100)!.TargetTravelCoordinatePercent);
+        time.Advance(TimeSpan.FromSeconds(1.5));
+        Assert.Equal(90, coordinator.GetState(100)!.Position!.Value, precision: 6);
+        time.Advance(TimeSpan.FromSeconds(1.5));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Stopped);
+
+        Assert.Equal(80, coordinator.GetState(100)!.Position);
+        Assert.Equal(["Down", "Stop"], session.Commands.Select(x => x.Command).ToArray());
+    }
+
+    [Fact]
+    public async Task ActiveTargetChangeUsesNonlinearTargetCoordinateFromTheOriginalTransmission()
+    {
+        using var directory = new TemporaryDirectory();
+        WritePiecewiseMap(directory.Path, 100, 10, 12,
+            [new(0, 0), new(50, 20), new(75, 60), new(100, 100)],
+            [new(0, 100), new(25, 80), new(50, 40), new(100, 0)]);
+        var time = new ManualTimeProvider();
+        var session = new FakeCoverSession([100]);
+        await using var coordinator = CreateCoordinator(directory.Path, session, time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.True(await coordinator.CorrectPositionAsync(100, 0, TestContext.Current.CancellationToken));
+
+        Assert.True(await coordinator.HandleCommandAsync(100, "position", "20", TestContext.Current.CancellationToken));
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.True(await coordinator.HandleCommandAsync(100, "position", "60", TestContext.Current.CancellationToken));
+        Assert.Equal(75, coordinator.GetState(100)!.TargetTravelCoordinatePercent);
+
+        time.Advance(TimeSpan.FromSeconds(6.5));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Stopped);
+
+        Assert.Equal(60, coordinator.GetState(100)!.Position);
+        Assert.Equal(["Up", "Stop"], session.Commands.Select(x => x.Command).ToArray());
+    }
+
+    [Fact]
+    public async Task LatePiecewiseStopUsesActualTransmissionCompletionThroughTheCurve()
+    {
+        using var directory = new TemporaryDirectory();
+        WritePiecewiseMap(directory.Path, 100, 10, 12,
+            [new(0, 0), new(50, 20), new(75, 60), new(100, 100)],
+            [new(0, 100), new(25, 80), new(50, 40), new(100, 0)]);
+        var time = new ManualTimeProvider();
+        var session = new FakeCoverSession([100]);
+        await using var coordinator = CreateCoordinator(directory.Path, session, time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.True(await coordinator.CorrectPositionAsync(100, 0, TestContext.Current.CancellationToken));
+        Assert.True(await coordinator.HandleCommandAsync(100, "position", "20", TestContext.Current.CancellationToken));
+
+        // The fake clock advances past the requested 5 second stop deadline before dispatch.
+        time.Advance(TimeSpan.FromSeconds(6));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Stopped);
+
+        Assert.Equal(36, coordinator.GetState(100)!.Position!.Value, precision: 6);
+        Assert.Equal(1_000, coordinator.GetState(100)!.StopDeadlineLatenessMilliseconds);
+    }
+
+    [Fact]
+    public async Task NonlinearEstimatorPausesForConfiguredPhysicalStartupDelay()
+    {
+        using var directory = new TemporaryDirectory();
+        WritePiecewiseMap(directory.Path, 100, 10, 12,
+            [new(0, 0), new(50, 20), new(75, 60), new(100, 100)],
+            [new(0, 100), new(25, 80), new(50, 40), new(100, 0)],
+            openStartDelayMilliseconds: 1_000);
+        var time = new ManualTimeProvider();
+        var session = new FakeCoverSession([100]);
+        await using var coordinator = CreateCoordinator(directory.Path, session, time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.True(await coordinator.CorrectPositionAsync(100, 0, TestContext.Current.CancellationToken));
+        Assert.True(await coordinator.HandleCommandAsync(100, "position", "20", TestContext.Current.CancellationToken));
+
+        time.Advance(TimeSpan.FromSeconds(0.9));
+        Assert.Equal(0, coordinator.GetState(100)!.Position);
+        time.Advance(TimeSpan.FromSeconds(2.6));
+        Assert.Equal(10, coordinator.GetState(100)!.Position!.Value, precision: 6);
+    }
+
+    [Fact]
+    public async Task NonlinearDirectionReversalMapsThroughTheNewDirectionCurve()
+    {
+        using var directory = new TemporaryDirectory();
+        WritePiecewiseMap(directory.Path, 100, 10, 12,
+            [new(0, 0), new(50, 20), new(75, 60), new(100, 100)],
+            [new(0, 100), new(25, 80), new(50, 40), new(100, 0)]);
+        var time = new ManualTimeProvider();
+        var session = new FakeCoverSession([100]);
+        await using var coordinator = CreateCoordinator(directory.Path, session, time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.True(await coordinator.CorrectPositionAsync(100, 0, TestContext.Current.CancellationToken));
+        Assert.True(await coordinator.HandleCommandAsync(100, "position", "60", TestContext.Current.CancellationToken));
+        time.Advance(TimeSpan.FromSeconds(3.75));
+        Assert.Equal(15, coordinator.GetState(100)!.Position!.Value, precision: 6);
+
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Close", TestContext.Current.CancellationToken));
+        Assert.Equal(CoverMotionState.Closing, coordinator.GetState(100)!.Motion);
+        Assert.Equal(100, coordinator.GetState(100)!.TargetTravelCoordinatePercent);
+        time.Advance(TimeSpan.FromSeconds(2.25));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Closed);
+
+        Assert.Equal(0, coordinator.GetState(100)!.Position);
+        Assert.Equal(["Up", "Down", "Stop"], session.Commands.Select(x => x.Command).ToArray());
+    }
+
+    [Fact]
+    public async Task NonlinearStopLatencyCompensationUsesPhysicalStopTimeOnTheCurve()
+    {
+        using var directory = new TemporaryDirectory();
+        WritePiecewiseMap(directory.Path, 100, 10, 12,
+            [new(0, 0), new(50, 20), new(75, 60), new(100, 100)],
+            [new(0, 100), new(25, 80), new(50, 40), new(100, 0)],
+            stopDelayMilliseconds: 500);
+        var time = new ManualTimeProvider();
+        var session = new FakeCoverSession([100]);
+        await using var coordinator = CreateCoordinator(directory.Path, session, time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.True(await coordinator.CorrectPositionAsync(100, 0, TestContext.Current.CancellationToken));
+        Assert.True(await coordinator.HandleCommandAsync(100, "position", "20", TestContext.Current.CancellationToken));
+
+        time.Advance(TimeSpan.FromSeconds(4.5));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Stopped);
+
+        Assert.Equal(20, coordinator.GetState(100)!.Position!.Value, precision: 6);
+        Assert.Equal(["Up", "Stop"], session.Commands.Select(x => x.Command).ToArray());
+    }
+
+    [Fact]
+    public async Task ChangingNonlinearCalibrationInvalidatesSavedTravelCoordinate()
+    {
+        using var directory = new TemporaryDirectory();
+        var opening = new[] { new PositionCurvePoint(0, 0), new PositionCurvePoint(50, 20), new PositionCurvePoint(100, 100) };
+        var closing = new[] { new PositionCurvePoint(0, 100), new PositionCurvePoint(50, 40), new PositionCurvePoint(100, 0) };
+        WritePiecewiseMap(directory.Path, 100, 10, 12, opening, closing);
+        var priorSettings = new CoverConfigurationLoader(NullLogger.Instance).Load(directory.Path)[100].TimedSettings!;
+        await new PositionStateStore(directory.Path, NullLogger.Instance).SaveAsync(100,
+            new PersistedCoverState(20, CoverMotionState.Stopped, CoverPositionConfidence.Estimated,
+                null, null, null, DateTimeOffset.UnixEpoch, 0.5, CoverMotionState.Opening),
+            priorSettings.ConfigurationFingerprint, TestContext.Current.CancellationToken);
+
+        var changedOpening = new[] { new PositionCurvePoint(0, 0), new PositionCurvePoint(50, 25), new PositionCurvePoint(100, 100) };
+        WritePiecewiseMap(directory.Path, 100, 10, 12, changedOpening, closing);
+        var time = new ManualTimeProvider();
+        await using var coordinator = CreateCoordinator(directory.Path, new FakeCoverSession([100]), time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+
+        var state = coordinator.GetState(100)!;
+        Assert.Equal(CoverMotionState.Uncertain, state.Motion);
+        Assert.Equal(CoverPositionConfidence.Uncertain, state.Confidence);
+        Assert.Null(state.EstimatedTravelCoordinatePercent);
+        Assert.True(state.TravelCoordinateAmbiguous);
+        Assert.Contains("calibration changed", state.Diagnostic);
+    }
+
+    [Fact]
+    public async Task ExactTravelCoordinateOnPlateauSurvivesPersistenceAndAllowsResume()
+    {
+        using var directory = new TemporaryDirectory();
+        var opening = new[] { new PositionCurvePoint(0, 0), new PositionCurvePoint(25, 10),
+            new PositionCurvePoint(50, 10), new PositionCurvePoint(75, 55), new PositionCurvePoint(100, 100) };
+        var closing = new[] { new PositionCurvePoint(0, 100), new PositionCurvePoint(25, 75),
+            new PositionCurvePoint(75, 20), new PositionCurvePoint(100, 0) };
+        WritePiecewiseMap(directory.Path, 100, 10, 12, opening, closing);
+        var time = new ManualTimeProvider();
+        var firstSession = new FakeCoverSession([100]);
+        var firstCoordinator = CreateCoordinator(directory.Path, firstSession, time);
+        await firstCoordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.True(await firstCoordinator.CorrectPositionAsync(100, 0, TestContext.Current.CancellationToken));
+        Assert.True(await firstCoordinator.HandleCommandAsync(100, "position", "10", TestContext.Current.CancellationToken));
+        time.Advance(TimeSpan.FromSeconds(2.5));
+        await WaitUntilAsync(() => firstCoordinator.GetState(100)!.Motion == CoverMotionState.Stopped);
+        Assert.Equal(25, firstCoordinator.GetState(100)!.EstimatedTravelCoordinatePercent);
+        await firstCoordinator.DisposeAsync();
+
+        var resumedSession = new FakeCoverSession([100]);
+        await using var resumedCoordinator = CreateCoordinator(directory.Path, resumedSession, time);
+        await resumedCoordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(CoverMotionState.Stopped, resumedCoordinator.GetState(100)!.Motion);
+        Assert.Equal(25, resumedCoordinator.GetState(100)!.EstimatedTravelCoordinatePercent);
+        Assert.True(await resumedCoordinator.HandleCommandAsync(100, "position", "32.5", TestContext.Current.CancellationToken));
+        Assert.Equal(62.5, resumedCoordinator.GetState(100)!.TargetTravelCoordinatePercent);
+        Assert.Equal(["Up"], resumedSession.Commands.Select(x => x.Command).ToArray());
+    }
+
+    [Fact]
+    public async Task ManualCorrectionOnFlatSegmentDoesNotInventAUniqueTravelCoordinate()
+    {
+        using var directory = new TemporaryDirectory();
+        WritePiecewiseMap(directory.Path, 100, 10, 12,
+            [new(0, 0), new(25, 10), new(50, 10), new(75, 55), new(100, 100)],
+            [new(0, 100), new(25, 10), new(50, 10), new(75, 5), new(100, 0)]);
+        var time = new ManualTimeProvider();
+        var session = new FakeCoverSession([100]);
+        await using var coordinator = CreateCoordinator(directory.Path, session, time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.True(await coordinator.CorrectPositionAsync(100, 10, TestContext.Current.CancellationToken));
+
+        Assert.False(await coordinator.HandleCommandAsync(100, "position", "30", TestContext.Current.CancellationToken));
+
+        Assert.Empty(session.Commands);
+        Assert.True(coordinator.GetState(100)!.TravelCoordinateAmbiguous);
+        Assert.Contains("multiple", coordinator.GetState(100)!.Diagnostic);
+    }
+
+    [Fact]
+    public async Task AmbiguousReverseCoordinatePreservesKnownPriorDirectionCoordinate()
+    {
+        using var directory = new TemporaryDirectory();
+        WritePiecewiseMap(directory.Path, 100, 10, 12,
+            [new(0, 0), new(25, 10), new(50, 20), new(75, 60), new(100, 100)],
+            [new(0, 100), new(25, 70), new(50, 20), new(75, 20), new(100, 0)]);
+        var time = new ManualTimeProvider();
+        var session = new FakeCoverSession([100]);
+        await using var coordinator = CreateCoordinator(directory.Path, session, time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.True(await coordinator.CorrectPositionAsync(100, 0, TestContext.Current.CancellationToken));
+        Assert.True(await coordinator.HandleCommandAsync(100, "position", "20", TestContext.Current.CancellationToken));
+        time.Advance(TimeSpan.FromSeconds(5));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Stopped);
+
+        Assert.False(await coordinator.HandleCommandAsync(100, "position", "10", TestContext.Current.CancellationToken));
+        Assert.True(coordinator.GetState(100)!.TravelCoordinateAmbiguous);
+        var persisted = await new PositionStateStore(directory.Path, NullLogger.Instance).LoadAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(0.5, persisted.Devices[100].TravelCoordinate);
+        Assert.Equal(CoverMotionState.Opening, persisted.Devices[100].TravelCoordinateDirection);
+        Assert.True(persisted.Devices[100].TravelCoordinateAmbiguous);
+
+        Assert.True(await coordinator.HandleCommandAsync(100, "position", "40", TestContext.Current.CancellationToken));
+        Assert.Equal(["Up", "Stop", "Up"], session.Commands.Select(x => x.Command).ToArray());
+    }
+
+    [Fact]
+    public async Task NonlinearHardwareEndstopStillObservesFullTravelAndSendsNoAutomaticStop()
+    {
+        using var directory = new TemporaryDirectory();
+        WritePiecewiseMap(directory.Path, 100, 10, 12,
+            [new(0, 0), new(50, 20), new(75, 60), new(100, 100)],
+            [new(0, 100), new(25, 80), new(50, 40), new(100, 0)], "HardwareEndstop", margin: 1);
+        var time = new ManualTimeProvider();
+        var session = new FakeCoverSession([100]);
+        await using var coordinator = CreateCoordinator(directory.Path, session, time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.True(await coordinator.CorrectPositionAsync(100, 20, TestContext.Current.CancellationToken));
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Open", TestContext.Current.CancellationToken));
+
+        time.Advance(TimeSpan.FromSeconds(10.9));
+        Assert.Equal(CoverMotionState.Opening, coordinator.GetState(100)!.Motion);
+        time.Advance(TimeSpan.FromMilliseconds(100));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Open);
+
+        Assert.Equal(100, coordinator.GetState(100)!.Position);
+        Assert.Equal(CoverPositionConfidence.Estimated, coordinator.GetState(100)!.Confidence);
+        Assert.Equal(["Up"], session.Commands.Select(x => x.Command).ToArray());
+    }
+
+    [Fact]
     public async Task ConcurrentHeterogeneousCoversKeepIndependentTravelAndLatencyModels()
     {
         using var directory = new TemporaryDirectory();
@@ -1060,6 +1353,46 @@ public sealed class TimedCoverCoordinatorTests
                 ((JObject)entry["PositionTracking"]!)["EndpointStrategy"] = endpointStrategy;
         }
         File.WriteAllText(Path.Combine(dataPath, CoverConfigurationLoader.DeviceMapFile), entries.ToString());
+    }
+
+    private static void WritePiecewiseMap(
+        string dataPath,
+        int deviceId,
+        double openSeconds,
+        double closeSeconds,
+        IReadOnlyList<PositionCurvePoint> opening,
+        IReadOnlyList<PositionCurvePoint> closing,
+        string? endpointStrategy = null,
+        double margin = 0,
+        int openStartDelayMilliseconds = 0,
+        int stopDelayMilliseconds = 0)
+    {
+        var tracking = new JObject
+        {
+            ["Mode"] = "Timed",
+            ["OpenDurationSeconds"] = openSeconds,
+            ["CloseDurationSeconds"] = closeSeconds,
+            ["EndstopMarginSeconds"] = margin,
+            ["UpdateIntervalMilliseconds"] = 500,
+            ["OpenStartDelayMilliseconds"] = openStartDelayMilliseconds,
+            ["StopDelayMilliseconds"] = stopDelayMilliseconds,
+            ["PositionModel"] = "PiecewiseLinear",
+            ["OpeningCurve"] = new JArray(opening.Select(point => new JObject
+            {
+                ["TimePercent"] = point.TimePercent,
+                ["PositionPercent"] = point.PositionPercent
+            })),
+            ["ClosingCurve"] = new JArray(closing.Select(point => new JObject
+            {
+                ["TimePercent"] = point.TimePercent,
+                ["PositionPercent"] = point.PositionPercent
+            }))
+        };
+        if (endpointStrategy != null) tracking["EndpointStrategy"] = endpointStrategy;
+        File.WriteAllText(Path.Combine(dataPath, CoverConfigurationLoader.DeviceMapFile), new JArray
+        {
+            new JObject { ["Id"] = deviceId, ["Type"] = "cover", ["PositionTracking"] = tracking }
+        }.ToString());
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition)

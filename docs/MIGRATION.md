@@ -28,6 +28,10 @@ Existing timed cover entries can omit `EndpointStrategy`; they continue to use `
 
 To roll back, restore the backup or remove `EndpointStrategy` to return to `TimedStop`. That strategy change marks the estimate uncertain again. Recheck or recalibrate the cover before using intermediate position control. Interrupted movements are restored as uncertain and are never replayed after restart. A manual Stop remains available after reconnect.
 
+### Nonlinear position calibration
+
+Timed covers continue to default to the legacy `Linear` model. Switching to `PositionModel: "PiecewiseLinear"`, changing either direction's curve, or switching back to `Linear` changes the effective configuration fingerprint and marks the prior position uncertain at startup. Existing version 1 `positions.json` records remain readable; optional normalized travel coordinates are present only for newer state. Back up `deviceMap.json` and `positions.json`, check/correct or reference the cover after changing its model, and verify both directions before enabling other covers. See [POSITION_CALIBRATION.md](POSITION_CALIBRATION.md) for the offline CSV generator, full measurement workflow, plateau handling, acceptance procedure, and rollback steps.
+
 ### Command spacing and latency settings
 
 `SmartFriends:MinimumCommandIntervalMilliseconds` defaults to `0`, so adding the scheduler does not add a radio spacing delay. Test a nonzero value with representative one-cover and group operations before using it broadly; `2000` ms is an experimental evaluation value, not a validated default. Set it with `SmartFriends__MinimumCommandIntervalMilliseconds` when using environment configuration.

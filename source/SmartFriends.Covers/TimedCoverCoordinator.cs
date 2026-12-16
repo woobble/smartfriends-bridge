@@ -17,11 +17,17 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
     private sealed class Runtime(TimedCoverSettings settings)
     {
         public readonly TimedCoverSettings Settings = settings;
+        public readonly TimedCoverPositionModel PositionModel = new(settings);
         public readonly SemaphoreSlim Gate = new(1, 1);
         public readonly object StateLock = new();
         public double? Position;
         public double? StartPosition;
         public double? TargetPosition;
+        public double? CurrentTravelCoordinate;
+        public CoverMotionState? TravelCoordinateDirection;
+        public double? StartTravelCoordinate;
+        public double? TargetTravelCoordinate;
+        public bool TravelCoordinateAmbiguous;
         public CoverMotionState Motion = CoverMotionState.Unknown;
         public CoverPositionConfidence Confidence = CoverPositionConfidence.Unknown;
         public long StartTimestamp;
@@ -240,6 +246,9 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
             double? previousPosition;
             CoverMotionState previousMotion;
             CoverPositionConfidence previousConfidence;
+            double? previousTravelCoordinate;
+            CoverMotionState? previousTravelCoordinateDirection;
+            bool previousTravelCoordinateAmbiguous;
             DateTimeOffset? previousCorrection;
             DateTimeOffset previousUpdated;
             string? previousDiagnostic;
@@ -248,18 +257,29 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
                 previousPosition = runtime.Position;
                 previousMotion = runtime.Motion;
                 previousConfidence = runtime.Confidence;
+                previousTravelCoordinate = runtime.CurrentTravelCoordinate;
+                previousTravelCoordinateDirection = runtime.TravelCoordinateDirection;
+                previousTravelCoordinateAmbiguous = runtime.TravelCoordinateAmbiguous;
                 previousCorrection = runtime.LastPositionCorrection;
                 previousUpdated = runtime.LastUpdated;
                 previousDiagnostic = runtime.Diagnostic;
                 runtime.Position = position;
                 runtime.StartPosition = null;
                 runtime.TargetPosition = null;
+                runtime.CurrentTravelCoordinate = null;
+                runtime.TravelCoordinateDirection = null;
+                runtime.StartTravelCoordinate = null;
+                runtime.TargetTravelCoordinate = null;
+                runtime.TravelCoordinateAmbiguous = false;
                 runtime.Motion = position == 0 ? CoverMotionState.Closed
                     : position == 100 ? CoverMotionState.Open : CoverMotionState.Stopped;
                 runtime.Confidence = CoverPositionConfidence.ManuallyCorrected;
                 runtime.LastPositionCorrection = now;
                 runtime.LastUpdated = now;
-                runtime.Diagnostic = null;
+                runtime.TravelCoordinateAmbiguous = IsPositionAmbiguous(runtime, position);
+                runtime.Diagnostic = runtime.TravelCoordinateAmbiguous
+                    ? "The manual position lies on a flat calibration segment; the motor travel coordinate is not unique. Intermediate positioning is available only in a direction with a unique inverse coordinate or after endpoint referencing."
+                    : null;
                 runtime.LastExternalCommand = null;
             }
 
@@ -274,6 +294,9 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
                     runtime.Position = previousPosition;
                     runtime.Motion = previousMotion;
                     runtime.Confidence = previousConfidence;
+                    runtime.CurrentTravelCoordinate = previousTravelCoordinate;
+                    runtime.TravelCoordinateDirection = previousTravelCoordinateDirection;
+                    runtime.TravelCoordinateAmbiguous = previousTravelCoordinateAmbiguous;
                     runtime.LastPositionCorrection = previousCorrection;
                     runtime.LastUpdated = previousUpdated;
                     runtime.Diagnostic = previousDiagnostic;
@@ -321,6 +344,7 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
                     && runtime.Position == target;
             }
 
+            if (alreadyMovingToTarget && !explicitCalibration) return true;
             if (!usesHardwareEndstop && !explicitCalibration && (alreadyMovingToTarget || alreadyAtTarget)) return true;
             if (!usesHardwareEndstop && current != null && !explicitCalibration && Math.Abs(target - current.Value) < 0.0001)
                 return true;
@@ -332,18 +356,23 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
             var startDelay = TimeSpan.FromMilliseconds(endpoint == CoverEndpoint.Open
                 ? runtime.Settings.OpenStartDelayMilliseconds
                 : runtime.Settings.CloseStartDelayMilliseconds);
+            var referenceFromEstimatedEndpoint = usesHardwareEndstop && current == target;
+            var movementStartPosition = referenceFromEstimatedEndpoint ? null : current;
+            var startingCoordinate = current == null || referenceFromEstimatedEndpoint
+                ? null
+                : GetStartingTravelCoordinate(runtime, direction, current.Value);
             var terminationPolicy = usesHardwareEndstop
                 ? MovementTerminationPolicy.HardwareEndstopObservation
                 : MovementTerminationPolicy.ScheduledStop;
-            var travel = usesHardwareEndstop || current == null
+            var travel = usesHardwareEndstop || current == null || startingCoordinate == null
                 ? TimeSpan.FromSeconds(fullTravelSeconds)
-                : TimedCoverEstimator.GetTravelDuration(current.Value, target, fullTravelSeconds);
+                : runtime.PositionModel.GetTravelDuration(direction, current.Value, target, fullTravelSeconds, startingCoordinate);
             travel += TimeSpan.FromSeconds(runtime.Settings.EndstopMarginSeconds);
             travel = terminationPolicy == MovementTerminationPolicy.HardwareEndstopObservation
                 ? travel + startDelay
                 : MaxZero(travel + startDelay - TimeSpan.FromMilliseconds(runtime.Settings.StopDelayMilliseconds));
 
-            return await StartMovementLockedAsync(runtime, motorKind, direction, current, target, travel, startDelay,
+            return await StartMovementLockedAsync(runtime, motorKind, direction, movementStartPosition, target, startingCoordinate, 1, travel, startDelay,
                 terminationPolicy, cancellationToken, explicitCalibration);
         }
         finally
@@ -371,6 +400,8 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
             CoverMotionState existingDirection;
             CoverPositionConfidence confidence;
             double? startPosition;
+            double? startTravelCoordinate;
+            double? previousTargetTravelCoordinate;
             long startTimestamp;
             bool commandTransmitted;
             lock (runtime.StateLock)
@@ -380,6 +411,8 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
                 existingDirection = runtime.Motion;
                 confidence = runtime.Confidence;
                 startPosition = runtime.StartPosition;
+                startTravelCoordinate = runtime.StartTravelCoordinate;
+                previousTargetTravelCoordinate = runtime.TargetTravelCoordinate;
                 startTimestamp = runtime.StartTimestamp;
                 commandTransmitted = runtime.MovementCommandTransmissionSucceeded;
             }
@@ -395,14 +428,21 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
             var direction = target > current.Value ? CoverMotionState.Opening : CoverMotionState.Closing;
             if (moving && direction == existingDirection && startPosition != null)
             {
+                if (startTravelCoordinate == null)
+                {
+                    await ReportCoordinateAmbiguityLockedAsync(runtime, direction, startPosition.Value, cancellationToken);
+                    return false;
+                }
                 var elapsed = Math.Max(0, _timeProvider.GetElapsedTime(startTimestamp).TotalSeconds);
                 var fullTravel = direction == CoverMotionState.Opening
                     ? runtime.Settings.OpenDurationSeconds
                     : runtime.Settings.CloseDurationSeconds;
+                var activeTargetTravelCoordinate = runtime.PositionModel.GetTargetTravelCoordinate(
+                    direction, target, startTravelCoordinate.Value);
                 var startDelay = TimeSpan.FromMilliseconds(direction == CoverMotionState.Opening
                     ? runtime.Settings.OpenStartDelayMilliseconds
                     : runtime.Settings.CloseStartDelayMilliseconds);
-                var duration = MaxZero(TimedCoverEstimator.GetTravelDuration(startPosition.Value, target, fullTravel)
+                var duration = MaxZero(TimeSpan.FromSeconds(Math.Max(0, activeTargetTravelCoordinate - startTravelCoordinate.Value) * fullTravel)
                     + startDelay - TimeSpan.FromMilliseconds(runtime.Settings.StopDelayMilliseconds));
                 if (duration.TotalSeconds <= elapsed && commandTransmitted)
                     return await StopLockedAsync(runtime, cancellationToken, shutdown: false);
@@ -422,6 +462,7 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
                     previousCalibrationInProgress = runtime.CalibrationInProgress;
                     previousDiagnostic = runtime.Diagnostic;
                     runtime.TargetPosition = target;
+                    runtime.TargetTravelCoordinate = activeTargetTravelCoordinate;
                     runtime.CompletionObservationDuration = duration;
                     runtime.EstimatedStartDelay = startDelay;
                     runtime.TerminationPolicy = MovementTerminationPolicy.ScheduledStop;
@@ -438,6 +479,7 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
                     lock (runtime.StateLock)
                     {
                         runtime.TargetPosition = previousTarget;
+                        runtime.TargetTravelCoordinate = previousTargetTravelCoordinate;
                         runtime.CompletionObservationDuration = previousDuration;
                         runtime.EstimatedStartDelay = previousStartDelay;
                         runtime.TerminationPolicy = previousTerminationPolicy;
@@ -452,15 +494,27 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
                 return true;
             }
 
-            var travelDuration = TimedCoverEstimator.GetTravelDuration(current.Value, target,
-                direction == CoverMotionState.Opening ? runtime.Settings.OpenDurationSeconds : runtime.Settings.CloseDurationSeconds);
+            var startingTravelCoordinate = GetStartingTravelCoordinate(runtime, direction, current.Value);
+            if (startingTravelCoordinate == null)
+            {
+                await ReportCoordinateAmbiguityLockedAsync(runtime, direction, current.Value, cancellationToken);
+                return false;
+            }
+            var fullTravelDuration = direction == CoverMotionState.Opening
+                ? runtime.Settings.OpenDurationSeconds
+                : runtime.Settings.CloseDurationSeconds;
+            var targetTravelCoordinate = runtime.PositionModel.GetTargetTravelCoordinate(
+                direction, target, startingTravelCoordinate.Value);
+            var travelDuration = TimeSpan.FromSeconds(Math.Max(0, targetTravelCoordinate - startingTravelCoordinate.Value)
+                * fullTravelDuration);
             var startDelayMilliseconds = direction == CoverMotionState.Opening
                 ? runtime.Settings.OpenStartDelayMilliseconds
                 : runtime.Settings.CloseStartDelayMilliseconds;
             var durationFromTransmission = MaxZero(travelDuration
                 + TimeSpan.FromMilliseconds(startDelayMilliseconds)
                 - TimeSpan.FromMilliseconds(runtime.Settings.StopDelayMilliseconds));
-            return await StartMovementLockedAsync(runtime, motorKind, direction, current, target, durationFromTransmission,
+            return await StartMovementLockedAsync(runtime, motorKind, direction, current, target,
+                startingTravelCoordinate, targetTravelCoordinate, durationFromTransmission,
                 TimeSpan.FromMilliseconds(startDelayMilliseconds),
                 MovementTerminationPolicy.ScheduledStop, cancellationToken);
         }
@@ -476,6 +530,8 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
         CoverMotionState direction,
         double? startingPosition,
         double target,
+        double? startingTravelCoordinate,
+        double? targetTravelCoordinate,
         TimeSpan duration,
         TimeSpan startDelay,
         MovementTerminationPolicy terminationPolicy,
@@ -484,10 +540,16 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
     {
         CoverMotionState previousMotion;
         CoverPositionConfidence previousConfidence;
+        double? previousTravelCoordinate;
+        CoverMotionState? previousTravelCoordinateDirection;
+        bool previousTravelCoordinateAmbiguous;
         lock (runtime.StateLock)
         {
             previousMotion = runtime.Motion;
             previousConfidence = runtime.Confidence;
+            previousTravelCoordinate = runtime.CurrentTravelCoordinate;
+            previousTravelCoordinateDirection = runtime.TravelCoordinateDirection;
+            previousTravelCoordinateAmbiguous = runtime.TravelCoordinateAmbiguous;
         }
         var previousMovementWasActive = IsMoving(previousMotion);
         CancelOperation(runtime);
@@ -499,6 +561,11 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
             runtime.StartPosition = startingPosition;
             runtime.Position = startingPosition;
             runtime.TargetPosition = target;
+            runtime.StartTravelCoordinate = startingTravelCoordinate;
+            runtime.CurrentTravelCoordinate = startingTravelCoordinate;
+            runtime.TravelCoordinateDirection = startingTravelCoordinate == null ? null : direction;
+            runtime.TargetTravelCoordinate = targetTravelCoordinate;
+            runtime.TravelCoordinateAmbiguous = startingPosition != null && startingTravelCoordinate == null;
             runtime.StartTimestamp = _timeProvider.GetTimestamp();
             runtime.EstimatedStartDelay = startDelay;
             runtime.CompletionObservationDuration = duration;
@@ -506,11 +573,14 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
             runtime.MovementCommandTransmissionSucceeded = false;
             runtime.CalibrationInProgress = endstopCalibration;
             runtime.Motion = direction;
-            runtime.Confidence = startingPosition == null ? CoverPositionConfidence.Unknown : CoverPositionConfidence.Estimated;
+            runtime.Confidence = startingPosition == null ? CoverPositionConfidence.Unknown
+                : startingTravelCoordinate == null ? CoverPositionConfidence.Uncertain : CoverPositionConfidence.Estimated;
             runtime.LastUpdated = now;
             runtime.Diagnostic = endstopCalibration
                 ? $"Endstop calibration to the {(target == 100 ? "open" : "closed")} endstop is in progress; position remains an estimate."
-                : "Movement command is queued; position timing begins after successful transmission.";
+                : startingPosition != null && startingTravelCoordinate == null
+                    ? "Movement command is queued, but the calibrated curve maps this position to multiple travel coordinates; intermediate estimates remain unavailable until endpoint referencing."
+                    : "Movement command is queued; position timing begins after successful transmission.";
             runtime.LastExternalCommand = null;
         }
 
@@ -521,13 +591,15 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             await HandleUnpersistedMovementAsync(runtime, motorKind, startingPosition,
-                previousMotion, previousConfidence, previousMovementWasActive);
+                previousMotion, previousConfidence, previousTravelCoordinate,
+                previousTravelCoordinateDirection, previousTravelCoordinateAmbiguous, previousMovementWasActive);
             throw;
         }
         catch (Exception exception)
         {
             await HandleUnpersistedMovementAsync(runtime, motorKind, startingPosition,
-                previousMotion, previousConfidence, previousMovementWasActive);
+                previousMotion, previousConfidence, previousTravelCoordinate,
+                previousTravelCoordinateDirection, previousTravelCoordinateAmbiguous, previousMovementWasActive);
             _logger.LogError(exception, "Refusing to move timed cover {DeviceId} because its in-progress state could not be persisted.", runtime.Settings.DeviceId);
             return false;
         }
@@ -613,6 +685,9 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
         double? startingPosition,
         CoverMotionState previousMotion,
         CoverPositionConfidence previousConfidence,
+        double? previousTravelCoordinate,
+        CoverMotionState? previousTravelCoordinateDirection,
+        bool previousTravelCoordinateAmbiguous,
         bool previousMovementWasActive)
     {
         if (previousMovementWasActive)
@@ -628,6 +703,8 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
                 runtime.Position = startingPosition;
                 runtime.StartPosition = null;
                 runtime.TargetPosition = null;
+                runtime.StartTravelCoordinate = null;
+                runtime.TargetTravelCoordinate = null;
                 runtime.Motion = CoverMotionState.Uncertain;
                 runtime.Confidence = CoverPositionConfidence.Uncertain;
                 runtime.CalibrationInProgress = false;
@@ -651,6 +728,11 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
             runtime.Position = startingPosition;
             runtime.StartPosition = null;
             runtime.TargetPosition = null;
+            runtime.StartTravelCoordinate = null;
+            runtime.TargetTravelCoordinate = null;
+            runtime.CurrentTravelCoordinate = previousTravelCoordinate;
+            runtime.TravelCoordinateDirection = previousTravelCoordinateDirection;
+            runtime.TravelCoordinateAmbiguous = previousTravelCoordinateAmbiguous;
             runtime.Motion = previousMotion;
             runtime.Confidence = previousConfidence;
             runtime.CalibrationInProgress = false;
@@ -906,6 +988,11 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
             runtime.Position = target;
             runtime.TargetPosition = null;
             runtime.StartPosition = null;
+            runtime.CurrentTravelCoordinate = 1;
+            runtime.TravelCoordinateDirection = runtime.Motion;
+            runtime.StartTravelCoordinate = null;
+            runtime.TargetTravelCoordinate = null;
+            runtime.TravelCoordinateAmbiguous = false;
             runtime.Motion = target == 100 ? CoverMotionState.Open : CoverMotionState.Closed;
             runtime.Confidence = CoverPositionConfidence.Estimated;
             if (calibrationCompleted) runtime.LastEndstopCalibration = _timeProvider.GetUtcNow();
@@ -976,6 +1063,7 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
     {
         bool calibrationCompleted;
         double? achievedPosition = null;
+        double? achievedTravelCoordinate = null;
         lock (runtime.StateLock)
         {
             if (runtime.Generation != generation || !IsMoving(runtime.Motion)) return true;
@@ -988,19 +1076,29 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
                 var fullTravel = runtime.Motion == CoverMotionState.Opening
                     ? runtime.Settings.OpenDurationSeconds
                     : runtime.Settings.CloseDurationSeconds;
-                achievedPosition = TimedCoverEstimator.EstimatePosition(runtime.StartPosition, runtime.Motion,
-                    runtime.StartTimestamp, estimatedPhysicalStop, fullTravel, _timeProvider,
-                    runtime.EstimatedStartDelay.TotalSeconds);
-                if (achievedPosition == null && runtime.StartPosition == null && (target is 0 or 100)
+                achievedTravelCoordinate = EstimateTravelCoordinateAtLocked(runtime, estimatedPhysicalStop);
+                achievedPosition = achievedTravelCoordinate == null
+                    ? null
+                    : runtime.PositionModel.GetPosition(runtime.Motion, achievedTravelCoordinate.Value);
+                if (achievedPosition == null && runtime.StartTravelCoordinate == null && (target is 0 or 100)
                     && _timeProvider.GetElapsedTime(runtime.StartTimestamp, estimatedPhysicalStop).TotalSeconds
                         >= fullTravel + runtime.EstimatedStartDelay.TotalSeconds)
                 {
                     achievedPosition = target;
+                    achievedTravelCoordinate = 1;
                 }
             }
             runtime.Position = achievedPosition ?? EstimateCurrentPositionLocked(runtime);
+            if (achievedTravelCoordinate != null)
+            {
+                runtime.CurrentTravelCoordinate = achievedTravelCoordinate;
+                runtime.TravelCoordinateDirection = runtime.Motion;
+                runtime.TravelCoordinateAmbiguous = false;
+            }
             runtime.TargetPosition = null;
             runtime.StartPosition = null;
+            runtime.StartTravelCoordinate = null;
+            runtime.TargetTravelCoordinate = null;
             runtime.Motion = !result.Succeeded || achievedPosition == null
                 ? CoverMotionState.Uncertain
                 : achievedPosition <= 0.0001 ? CoverMotionState.Closed
@@ -1091,6 +1189,8 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
                 runtime.MovementCommandTransmissionSucceeded = false;
                 runtime.TargetPosition = null;
                 runtime.StartPosition = null;
+                runtime.StartTravelCoordinate = null;
+                runtime.TargetTravelCoordinate = null;
                 runtime.Diagnostic = stopped
                     ? shutdown
                         ? "Shutdown sent a best-effort Stop, but the protocol does not confirm physical movement ended. The position remains uncertain."
@@ -1113,6 +1213,8 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
             runtime.Position = position;
             runtime.StartPosition = null;
             runtime.TargetPosition = null;
+            runtime.StartTravelCoordinate = null;
+            runtime.TargetTravelCoordinate = null;
             runtime.CalibrationInProgress = false;
             runtime.MovementCommandTransmissionSucceeded = false;
             runtime.TerminationPolicy = MovementTerminationPolicy.ScheduledStop;
@@ -1226,6 +1328,11 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
                 runtime.Position = position;
                 runtime.StartPosition = null;
                 runtime.TargetPosition = null;
+                runtime.StartTravelCoordinate = null;
+                runtime.TargetTravelCoordinate = null;
+                runtime.CurrentTravelCoordinate = null;
+                runtime.TravelCoordinateDirection = null;
+                runtime.TravelCoordinateAmbiguous = true;
                 runtime.CalibrationInProgress = false;
                 runtime.Motion = CoverMotionState.Uncertain;
                 runtime.Confidence = CoverPositionConfidence.Uncertain;
@@ -1345,7 +1452,8 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
                         lock (runtime.StateLock)
                         {
                             state = new PersistedCoverState(runtime.Position, runtime.Motion, runtime.Confidence,
-                                runtime.TargetPosition, runtime.LastPositionCorrection, runtime.LastEndstopCalibration, runtime.LastUpdated);
+                                runtime.TargetPosition, runtime.LastPositionCorrection, runtime.LastEndstopCalibration, runtime.LastUpdated,
+                                runtime.CurrentTravelCoordinate, runtime.TravelCoordinateDirection, runtime.TravelCoordinateAmbiguous);
                         }
                         await _stateStore.SaveAsync(item.DeviceId, state, item.Fingerprint, cancellationToken);
                     }
@@ -1405,6 +1513,9 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
             {
                 runtime.LastEndstopCalibration = state.LastEndstopCalibration;
                 runtime.Position = state.Position;
+                runtime.CurrentTravelCoordinate = state.TravelCoordinate;
+                runtime.TravelCoordinateDirection = state.TravelCoordinateDirection;
+                runtime.TravelCoordinateAmbiguous = state.TravelCoordinateAmbiguous;
                 runtime.LastPositionCorrection = state.LastPositionCorrection;
                 runtime.LastUpdated = state.LastUpdated;
                 runtime.TargetPosition = null;
@@ -1413,6 +1524,11 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
                     || state.Confidence == CoverPositionConfidence.Uncertain)
                 {
                     runtime.CalibrationInProgress = false;
+                    runtime.CurrentTravelCoordinate = null;
+                    runtime.TravelCoordinateDirection = null;
+                    runtime.StartTravelCoordinate = null;
+                    runtime.TargetTravelCoordinate = null;
+                    runtime.TravelCoordinateAmbiguous = true;
                     runtime.Motion = CoverMotionState.Uncertain;
                     runtime.Confidence = CoverPositionConfidence.Uncertain;
                     if (configurationChanged) runtime.LastEndstopCalibration = null;
@@ -1567,6 +1683,8 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
             runtime.Position = EstimateCurrentPositionLocked(runtime) ?? runtime.Position;
             runtime.StartPosition = null;
             runtime.TargetPosition = null;
+            runtime.StartTravelCoordinate = null;
+            runtime.TargetTravelCoordinate = null;
             runtime.CalibrationInProgress = false;
             runtime.MovementCommandTransmissionSucceeded = false;
             runtime.Motion = CoverMotionState.Uncertain;
@@ -1595,6 +1713,8 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
             runtime.Position = EstimateCurrentPositionLocked(runtime) ?? runtime.Position;
             runtime.StartPosition = null;
             runtime.TargetPosition = null;
+            runtime.StartTravelCoordinate = null;
+            runtime.TargetTravelCoordinate = null;
             runtime.CalibrationInProgress = false;
             runtime.Motion = CoverMotionState.Uncertain;
             runtime.Confidence = CoverPositionConfidence.Uncertain;
@@ -1618,7 +1738,8 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
             lock (runtime.StateLock)
             {
                 state = new PersistedCoverState(runtime.Position, runtime.Motion, runtime.Confidence,
-                    runtime.TargetPosition, runtime.LastPositionCorrection, runtime.LastEndstopCalibration, runtime.LastUpdated);
+                    runtime.TargetPosition, runtime.LastPositionCorrection, runtime.LastEndstopCalibration, runtime.LastUpdated,
+                    runtime.CurrentTravelCoordinate, runtime.TravelCoordinateDirection, runtime.TravelCoordinateAmbiguous);
             }
             await _stateStore.SaveAsync(runtime.Settings.DeviceId, state, runtime.Settings.ConfigurationFingerprint,
                 cancellationToken, allowReplaceCorrupt);
@@ -1644,7 +1765,16 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
                 StopDeadlineLatenessMilliseconds = runtime.LastStopDeadlineLatenessMilliseconds,
                 OpenStartDelayMilliseconds = runtime.Settings.OpenStartDelayMilliseconds,
                 CloseStartDelayMilliseconds = runtime.Settings.CloseStartDelayMilliseconds,
-                StopDelayMilliseconds = runtime.Settings.StopDelayMilliseconds
+                StopDelayMilliseconds = runtime.Settings.StopDelayMilliseconds,
+                PositionModel = runtime.Settings.PositionModel.ToString(),
+                ActiveCurveDirection = (IsMoving(runtime.Motion) ? runtime.Motion : runtime.TravelCoordinateDirection)?.ToString(),
+                EstimatedTravelCoordinatePercent = (IsMoving(runtime.Motion)
+                    ? EstimateCurrentTravelCoordinateLocked(runtime)
+                    : runtime.CurrentTravelCoordinate) is { } coordinate ? coordinate * 100 : null,
+                TargetTravelCoordinatePercent = runtime.TargetTravelCoordinate is { } targetCoordinate
+                    ? targetCoordinate * 100 : null,
+                TravelCoordinateAmbiguous = runtime.TravelCoordinateAmbiguous,
+                CalibrationFingerprint = runtime.Settings.CalibrationFingerprint
             };
         }
     }
@@ -1666,11 +1796,79 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
     private double? EstimateCurrentPositionLocked(Runtime runtime)
     {
         if (!runtime.MovementCommandTransmissionSucceeded) return runtime.Position;
-        return TimedCoverEstimator.EstimatePosition(runtime.StartPosition, runtime.Motion, runtime.StartTimestamp,
-            _timeProvider.GetTimestamp(), runtime.Motion == CoverMotionState.Opening
-                ? runtime.Settings.OpenDurationSeconds
-                : runtime.Settings.CloseDurationSeconds, _timeProvider,
-            runtime.EstimatedStartDelay.TotalSeconds) ?? runtime.Position;
+        var coordinate = EstimateCurrentTravelCoordinateLocked(runtime);
+        return coordinate == null
+            ? runtime.Position
+            : runtime.PositionModel.GetPosition(runtime.Motion, coordinate.Value);
+    }
+
+    private double? EstimateCurrentTravelCoordinateLocked(Runtime runtime)
+    {
+        if (!IsMoving(runtime.Motion)) return runtime.CurrentTravelCoordinate;
+        if (!runtime.MovementCommandTransmissionSucceeded) return runtime.StartTravelCoordinate;
+        var coordinate = EstimateTravelCoordinateAtLocked(runtime, _timeProvider.GetTimestamp());
+        if (coordinate != null)
+        {
+            runtime.CurrentTravelCoordinate = coordinate;
+            runtime.TravelCoordinateDirection = runtime.Motion;
+        }
+        return coordinate;
+    }
+
+    private double? EstimateTravelCoordinateAtLocked(Runtime runtime, long timestamp)
+    {
+        if (runtime.StartTravelCoordinate == null) return null;
+        var fullTravel = runtime.Motion == CoverMotionState.Opening
+            ? runtime.Settings.OpenDurationSeconds
+            : runtime.Settings.CloseDurationSeconds;
+        if (!double.IsFinite(fullTravel) || fullTravel <= 0) return null;
+        var elapsed = Math.Max(0, _timeProvider.GetElapsedTime(runtime.StartTimestamp, timestamp).TotalSeconds
+            - runtime.EstimatedStartDelay.TotalSeconds);
+        return Math.Clamp(runtime.StartTravelCoordinate.Value + elapsed / fullTravel, 0, 1);
+    }
+
+    private double? GetStartingTravelCoordinate(Runtime runtime, CoverMotionState direction, double position)
+    {
+        lock (runtime.StateLock)
+        {
+            var directionStartEndpoint = direction == CoverMotionState.Opening ? 0d : 100d;
+            if (position == directionStartEndpoint) return 0;
+
+            if (runtime.TravelCoordinateDirection == direction && runtime.CurrentTravelCoordinate != null)
+            {
+                var coordinate = IsMoving(runtime.Motion)
+                    ? EstimateCurrentTravelCoordinateLocked(runtime)
+                    : runtime.CurrentTravelCoordinate;
+                if (coordinate != null) return coordinate;
+            }
+
+            var range = runtime.PositionModel.GetCoordinateRange(direction, position);
+            return range.IsUnique ? range.Minimum : null;
+        }
+    }
+
+    private static bool IsPositionAmbiguous(Runtime runtime, double position) => position is not (0 or 100)
+        && (!runtime.PositionModel.GetCoordinateRange(CoverMotionState.Opening, position).IsUnique
+            || !runtime.PositionModel.GetCoordinateRange(CoverMotionState.Closing, position).IsUnique);
+
+    private async Task ReportCoordinateAmbiguityLockedAsync(
+        Runtime runtime,
+        CoverMotionState direction,
+        double position,
+        CancellationToken cancellationToken)
+    {
+        lock (runtime.StateLock)
+        {
+            runtime.TravelCoordinateAmbiguous = true;
+            runtime.Diagnostic = $"Position {position.ToString("0.###", CultureInfo.InvariantCulture)}% maps to multiple {direction.ToString().ToLowerInvariant()} travel coordinates on the configured flat calibration segment. Intermediate movement is withheld until a unique coordinate is known; reference at an endpoint or correct the position away from the plateau.";
+            runtime.LastUpdated = _timeProvider.GetUtcNow();
+        }
+        try { await PersistAsync(runtime, cancellationToken, allowReplaceCorrupt: true); }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            _logger.LogError(exception, "Unable to persist ambiguous calibration coordinate for timed cover {DeviceId}.", runtime.Settings.DeviceId);
+        }
+        RaiseStateChanged(runtime);
     }
 
     private static TimeSpan MaxZero(TimeSpan value) => value < TimeSpan.Zero ? TimeSpan.Zero : value;

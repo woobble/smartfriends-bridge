@@ -12,6 +12,12 @@ public enum CoverEndpointStrategy
     HardwareEndstop
 }
 
+public enum CoverPositionModelKind
+{
+    Linear,
+    PiecewiseLinear
+}
+
 public enum MovementTerminationPolicy
 {
     ScheduledStop,
@@ -53,7 +59,15 @@ public sealed record TimedCoverSettings(
     int OpenStartDelayMilliseconds,
     int CloseStartDelayMilliseconds,
     int StopDelayMilliseconds,
-    string ConfigurationFingerprint);
+    string ConfigurationFingerprint)
+{
+    public CoverPositionModelKind PositionModel { get; init; } = CoverPositionModelKind.Linear;
+    public IReadOnlyList<PositionCurvePoint> OpeningCurve { get; init; } = Array.Empty<PositionCurvePoint>();
+    public IReadOnlyList<PositionCurvePoint> ClosingCurve { get; init; } = Array.Empty<PositionCurvePoint>();
+    public string CalibrationFingerprint { get; init; } = "Linear";
+}
+
+public sealed record PositionCurvePoint(double TimePercent, double PositionPercent);
 
 public sealed record CoverDeviceConfiguration(
     int DeviceId,
@@ -86,4 +100,10 @@ public sealed record TimedCoverSnapshot(
     public int OpenStartDelayMilliseconds { get; init; }
     public int CloseStartDelayMilliseconds { get; init; }
     public int StopDelayMilliseconds { get; init; }
+    public string PositionModel { get; init; } = "Linear";
+    public string? ActiveCurveDirection { get; init; }
+    public double? EstimatedTravelCoordinatePercent { get; init; }
+    public double? TargetTravelCoordinatePercent { get; init; }
+    public bool TravelCoordinateAmbiguous { get; init; }
+    public string? CalibrationFingerprint { get; init; }
 }

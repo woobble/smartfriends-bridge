@@ -171,6 +171,44 @@ For example, a unidirectional Schellenberg roller shutter with tested independen
 
 Measure a motor by timing a full open run and a full close run separately, from an observed hardware endstop to the opposite endstop. Use several runs under normal load and choose representative durations. Keep the motor's physical endstop protection enabled. A successful SmartFriends command transmission does not prove that the motor moved or reached an endpoint.
 
+#### Position models and calibration
+
+Timed covers use `PositionModel: "Linear"` by default. This preserves existing estimates and configuration fingerprints. To opt in to nonlinear positioning, select `PiecewiseLinear` and provide an `OpeningCurve` and a `ClosingCurve`. Each curve maps normalized physical motor travel time to visible opening height. Opening coordinates run from `(0, 0)` to `(100, 100)`; closing coordinates run from `(0, 100)` to `(100, 0)`. Curves can use different point counts and irregular time spacing. Position values must be monotonic, but flat segments are valid. The bridge rejects malformed points rather than sorting or correcting them; each curve accepts 2 through 101 points.
+
+The following calibration values are synthetic examples only, not measured motor data:
+
+```json
+{
+  "PositionTracking": {
+    "Mode": "Timed",
+    "EndpointStrategy": "HardwareEndstop",
+    "OpenDurationSeconds": 17.77,
+    "CloseDurationSeconds": 17.72,
+    "PositionModel": "PiecewiseLinear",
+    "OpeningCurve": [
+      { "TimePercent": 0, "PositionPercent": 0 },
+      { "TimePercent": 25, "PositionPercent": 7 },
+      { "TimePercent": 50, "PositionPercent": 32 },
+      { "TimePercent": 75, "PositionPercent": 68 },
+      { "TimePercent": 100, "PositionPercent": 100 }
+    ],
+    "ClosingCurve": [
+      { "TimePercent": 0, "PositionPercent": 100 },
+      { "TimePercent": 25, "PositionPercent": 76 },
+      { "TimePercent": 50, "PositionPercent": 48 },
+      { "TimePercent": 75, "PositionPercent": 19 },
+      { "TimePercent": 100, "PositionPercent": 0 }
+    ]
+  }
+}
+```
+
+Forward estimates interpolate between neighboring points without extrapolation. Intermediate targets use the inverse curve for the commanded direction. A target on a flat segment is timed to the first coordinate that reaches that visible opening. While a movement is active, the bridge retains its known travel coordinate, including on a plateau. It persists that coordinate for a normally stopped movement so a later same-direction request can resume accurately. A manual correction on a plateau or a direction reversal whose new curve has multiple inverse coordinates remains ambiguous; an intermediate command in that direction is withheld and the diagnostic explains the ambiguity. Endpoint reference movements remain available. On a direction reversal, the bridge maps the current physical estimate through the new direction's curve; a static pair of curves cannot model every motor's mechanical hysteresis.
+
+Nonlinear model settings and both curves are included in the timed cover configuration fingerprint. Changing the model or any point marks the previous position estimate uncertain on startup; stored percentages are not silently reinterpreted. The optional persisted travel coordinate is used only when its configuration fingerprint still matches. Legacy state files remain readable. See [docs/POSITION_CALIBRATION.md](docs/POSITION_CALIBRATION.md) for the calibration procedure, CSV utility, migration, and acceptance checks.
+
+For `HardwareEndstop`, intermediate estimates use the selected curve and command transmission timing, but the endpoint observation remains the full configured travel duration plus startup delay and margin. Normal endpoint completion still sends no Stop. All model outputs are estimates, never sensor-confirmed positions. Native covers and awnings continue to use native SmartFriends feedback without virtual position modelling.
+
 `HardwareEndstop` does not send an endpoint Stop when its observation timer expires, but the timer still determines when the bridge publishes an estimated endpoint. Radio delays between SmartFriends acknowledging a request and the motor beginning to move can make that estimate early; set the margin from observed behavior and retain working physical endstops as the safety mechanism.
 
 The `position_confidence` MQTT attribute and REST `confidence` field distinguish these cases:
@@ -178,7 +216,7 @@ The `position_confidence` MQTT attribute and REST `confidence` field distinguish
 | Value | Meaning |
 | --- | --- |
 | `unknown` | No usable position estimate is available. |
-| `estimated` | Position is calculated from elapsed movement time and the configured travel duration, or is set to the requested endpoint after its observation period. This is not sensor confirmation. |
+| `estimated` | Position is calculated from elapsed physical movement time using the selected Linear or PiecewiseLinear curve, or is set to the requested endpoint after its observation period. This is not sensor confirmation. |
 | `manually_corrected` | An operator set the position after checking the physical cover. |
 | `uncertain` | An interruption, ambiguous command result, or calibration change means the stored estimate may be stale. |
 
@@ -196,9 +234,11 @@ The bridge uses Home Assistant coordinates internally: 0 is closed and 100 is op
 
 Timed covers retain the existing discovery identity and device identifier. Mapping parameters for safe presentation fields such as `name`, `icon`, `entity_category`, and `entity_picture` are applied. Parameters that change command topics, position topics, payloads, or position templates are ignored for timed covers so the estimate remains in Home Assistant coordinates. Native mappings still use the full existing template and override behavior.
 
-The REST API exposes authenticated `GET /covers` and `GET /covers/{id}` snapshots. Authenticated `POST /set/{id}/{kind?}` accepts a JSON body such as `{"value":"up"}` and controls timed covers, including `up`, `down`, `stop`, and `position` commands. `POST /covers/{id}/position/{position}` records a manual correction without moving the motor; first stop and physically check the cover, then enter its observed position. `POST /covers/{id}/calibrate/open` or `/covers/{id}/calibrate/closed` explicitly runs the motor toward that endpoint with the selected endpoint strategy. The calibration timestamp records completion of the timed observation (and, for `TimedStop`, Stop transmission); it is not sensor-confirmed endpoint feedback.
+The REST API exposes authenticated `GET /covers` and `GET /covers/{id}` snapshots, including the selected position model, active curve direction, estimated normalized travel coordinate, target coordinate, ambiguity flag, and calibration fingerprint. Authenticated `POST /set/{id}/{kind?}` accepts a JSON body such as `{"value":"up"}` and controls timed covers, including `up`, `down`, `stop`, and `position` commands. `POST /covers/{id}/position/{position}` records a manual correction without moving the motor; first stop and physically check the cover, then enter its observed position. `POST /covers/{id}/calibrate/open` or `/covers/{id}/calibrate/closed` explicitly runs the motor toward that endpoint with the selected endpoint strategy. The calibration timestamp records completion of the timed observation (and, for `TimedStop`, Stop transmission); it is not sensor-confirmed endpoint feedback.
 
 Timed positions and travel-configuration fingerprints are stored atomically in `positions.json` under `Mqtt:DataPath`. Stationary estimates are restored after restart. An interrupted or uncertain operation is restored as uncertain and is never extrapolated across downtime or replayed. Omitting `EndpointStrategy` continues to use `TimedStop` and retains the legacy fingerprint when other timing settings are unchanged. Changing between `TimedStop` and `HardwareEndstop` invalidates the prior estimate and calibration timestamp because endpoint timing and completion semantics differ. Correct the position after checking the cover or run an explicit endpoint calibration before requesting an intermediate position.
+
+When `PositionModel` is omitted or set to `Linear`, the original timed position fingerprint remains unchanged. Switching to `PiecewiseLinear` or changing either curve invalidates the saved estimate because the relationship between stored percentages and elapsed motor travel has changed. The position file remains version 1 and older records without optional travel-coordinate fields are valid. A matching nonlinear fingerprint allows restoration of a stationary travel coordinate, which is needed to resume from a flat segment. Restore and rollback details are in [docs/POSITION_CALIBRATION.md](docs/POSITION_CALIBRATION.md).
 
 For migration, back up `deviceMap.json` and `positions.json`, then add `"EndpointStrategy": "HardwareEndstop"` only to covers whose endstops have been verified. On first startup, changed strategy fingerprints mark those covers uncertain; send an open or close reference command, or correct the position after checking it. To roll back, restore the backup or remove the property (which selects `TimedStop`); the strategy change invalidates the estimate again, so recheck or recalibrate before using intermediate positions.
 

@@ -30,6 +30,41 @@ public sealed class PositionStateStoreTests
         Assert.Equal("fingerprint-124", loaded.ConfigurationFingerprints[124]);
     }
 
+    [Fact]
+    public async Task OptionalNonlinearTravelCoordinateRoundTripsWithoutChangingLegacyStateVersion()
+    {
+        using var directory = new TemporaryDirectory();
+        var store = new PositionStateStore(directory.Path, NullLogger.Instance);
+        await store.SaveAsync(100,
+            new PersistedCoverState(10, CoverMotionState.Stopped, CoverPositionConfidence.Estimated,
+                null, null, null, DateTimeOffset.UnixEpoch, 0.4, CoverMotionState.Opening),
+            "piecewise-fingerprint", TestContext.Current.CancellationToken);
+        await store.SaveAsync(101,
+            new PersistedCoverState(10, CoverMotionState.Stopped, CoverPositionConfidence.ManuallyCorrected,
+                null, DateTimeOffset.UnixEpoch, null, DateTimeOffset.UnixEpoch,
+                TravelCoordinateAmbiguous: true),
+            "piecewise-fingerprint", TestContext.Current.CancellationToken);
+        await store.SaveAsync(102,
+            new PersistedCoverState(10, CoverMotionState.Stopped, CoverPositionConfidence.Estimated,
+                null, null, null, DateTimeOffset.UnixEpoch, 0.4, CoverMotionState.Opening,
+                TravelCoordinateAmbiguous: true),
+            "piecewise-fingerprint", TestContext.Current.CancellationToken);
+
+        var loaded = await new PositionStateStore(directory.Path, NullLogger.Instance).LoadAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(0.4, loaded.Devices[100].TravelCoordinate);
+        Assert.Equal(CoverMotionState.Opening, loaded.Devices[100].TravelCoordinateDirection);
+        Assert.False(loaded.Devices[100].TravelCoordinateAmbiguous);
+        Assert.Null(loaded.Devices[101].TravelCoordinate);
+        Assert.True(loaded.Devices[101].TravelCoordinateAmbiguous);
+        Assert.Equal(0.4, loaded.Devices[102].TravelCoordinate);
+        Assert.Equal(CoverMotionState.Opening, loaded.Devices[102].TravelCoordinateDirection);
+        Assert.True(loaded.Devices[102].TravelCoordinateAmbiguous);
+        var document = Newtonsoft.Json.Linq.JObject.Parse(await File.ReadAllTextAsync(
+            Path.Combine(directory.Path, PositionStateStore.FileName), TestContext.Current.CancellationToken));
+        Assert.Equal(1, (int)document["Version"]!);
+    }
+
     [Theory]
     [InlineData("{")]
     [InlineData("{\"Version\":1,\"Devices\":[],\"Configurations\":{}}")]
