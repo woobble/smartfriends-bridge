@@ -19,16 +19,20 @@ public sealed class Session : BackgroundService
     private readonly IClient _client;
     private readonly ILogger<Session> _logger;
     private readonly Configuration _configuration;
+    private readonly TimeProvider _timeProvider;
+    private readonly ActuatorCommandScheduler _actuatorScheduler;
     private readonly Dictionary<string, DeviceDefinition> _definitions = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<int, RoomInfo> _rooms = [];
     private readonly Dictionary<int, DeviceInfo> _deviceInfos = [];
     private readonly Dictionary<int, CachedDeviceValue> _deviceValues = [];
+    private readonly ConcurrentDictionary<int, long> _nativeMovementGenerations = [];
     private readonly List<DeviceMaster> _deviceMasters = [];
     private TaskCompletionSource _connectionLost = NewSignal();
     private JToken? _raw;
     private long _lastUpdate;
     private long _stateRevision;
     private int _ready;
+    private long _commandSessionGeneration;
 
     public bool Ready => Volatile.Read(ref _ready) != 0;
     public long StateRevision => Interlocked.Read(ref _stateRevision);
@@ -46,10 +50,13 @@ public sealed class Session : BackgroundService
     public event EventHandler<bool>? ReadinessChanged;
     public event EventHandler<SessionStateChangedEventArgs>? StateChanged;
 
-    public Session(IOptions<Configuration> configuration, ILogger<Session> logger, IClient? client = null)
+    public Session(IOptions<Configuration> configuration, ILogger<Session> logger, IClient? client = null, TimeProvider? timeProvider = null)
     {
         _configuration = configuration.Value;
         _logger = logger;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _actuatorScheduler = new ActuatorCommandScheduler(
+            _configuration.MinimumCommandIntervalMilliseconds, _timeProvider, logger);
         _client = client ?? new Client(_configuration, logger);
         _client.DeviceUpdated += ClientDeviceUpdated;
         _client.ConnectionStateChanged += ClientConnectionStateChanged;
@@ -104,12 +111,27 @@ public sealed class Session : BackgroundService
 
     public async Task<bool> SetDeviceValue(int id, string? kind, int value, CancellationToken cancellationToken = default)
     {
-        return await SendDeviceCommand(id, device => device.GetAnalogCommand(kind, value), cancellationToken);
+        var options = string.Equals(kind, "position", StringComparison.OrdinalIgnoreCase)
+            ? new ActuatorCommandOptions(id, "Movement", NextNativeMovementGeneration(id))
+            : new ActuatorCommandOptions(id, "Native");
+        return (await QueueDeviceCommand(id, device => device.GetAnalogCommand(kind, value), options, cancellationToken)).Succeeded;
     }
 
     public async Task<bool> SetDeviceValue(int id, string? kind, string value, CancellationToken cancellationToken = default)
     {
-        return await SendDeviceCommand(id, device => device.GetKeywordCommand(kind, value), cancellationToken);
+        var isStop = string.Equals(value, "stop", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(value, "stopped", StringComparison.OrdinalIgnoreCase);
+        var isDirectional = string.Equals(value, "up", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(value, "down", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(value, "open", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(value, "close", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(value, "closed", StringComparison.OrdinalIgnoreCase);
+        var options = isStop
+            ? new ActuatorCommandOptions(id, "ManualStop", NextNativeMovementGeneration(id), ActuatorCommandPriority.SafetyStop)
+            : isDirectional
+                ? new ActuatorCommandOptions(id, "Movement", NextNativeMovementGeneration(id))
+                : new ActuatorCommandOptions(id, "Native");
+        return (await QueueDeviceCommand(id, device => device.GetKeywordCommand(kind, value), options, cancellationToken)).Succeeded;
     }
 
     public async Task<bool> SetDeviceValue(int id, string? kind, HsvValue value, CancellationToken cancellationToken = default)
@@ -119,7 +141,25 @@ public sealed class Session : BackgroundService
 
     private async Task<bool> SendDeviceCommand(int id, Func<DeviceMaster, CommandBase?> getCommand, CancellationToken cancellationToken)
     {
-        if (!Ready || !_client.Connected) return false;
+        return (await QueueDeviceCommand(id, getCommand, new ActuatorCommandOptions(id, "Native"), cancellationToken)).Succeeded;
+    }
+
+    public Task<ActuatorCommandTransmissionResult> QueueMovementCommand(
+        int id,
+        string kind,
+        string commandValue,
+        ActuatorCommandOptions options,
+        CancellationToken cancellationToken = default) =>
+        QueueDeviceCommand(id, device => device.GetKeywordCommand(kind, commandValue), options, cancellationToken);
+
+    private Task<ActuatorCommandTransmissionResult> QueueDeviceCommand(
+        int id,
+        Func<DeviceMaster, CommandBase?> getCommand,
+        ActuatorCommandOptions options,
+        CancellationToken cancellationToken)
+    {
+        if (!Ready || !_client.Connected)
+            return Task.FromResult(CreateUnavailableResult(id, options, "SmartFriends session is not ready."));
 
         CommandBase? command;
         lock (_stateLock)
@@ -128,23 +168,17 @@ public sealed class Session : BackgroundService
             command = device == null ? null : getCommand(device);
         }
 
-        if (command == null) return false;
+        if (command == null)
+            return Task.FromResult(CreateUnavailableResult(id, options, "SmartFriends device or command is unavailable."));
 
-        try
-        {
-            await _client.SendCommand(command, cancellationToken);
-            return true;
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            _logger.LogWarning(exception, "Failed to transmit a command for SmartFriends device {DeviceId}.", id);
-            return false;
-        }
+        var sessionGeneration = Interlocked.Read(ref _commandSessionGeneration);
+        options = options with { DeviceId = id, SessionGeneration = sessionGeneration };
+        return _actuatorScheduler.Enqueue(options,
+            token => _client.SendCommandWithTiming(command, _timeProvider, token), cancellationToken);
     }
+
+    private long NextNativeMovementGeneration(int deviceId) =>
+        _nativeMovementGenerations.AddOrUpdate(deviceId, 1, static (_, generation) => checked(generation + 1));
 
     public async Task<T?> SendAction<T>(int id, string kind, ObjectActionEnum action, CancellationToken cancellationToken = default)
     {
@@ -488,6 +522,8 @@ public sealed class Session : BackgroundService
     {
         var previous = Interlocked.Exchange(ref _ready, ready ? 1 : 0) != 0;
         if (previous == ready) return;
+        var generation = Interlocked.Increment(ref _commandSessionGeneration);
+        _actuatorScheduler.SetConnection(generation, ready);
 
         // Readiness changes invalidate MQTT snapshots in flight even when device
         // values themselves have not changed.
@@ -531,7 +567,25 @@ public sealed class Session : BackgroundService
         _client.DeviceUpdated -= ClientDeviceUpdated;
         _client.ConnectionStateChanged -= ClientConnectionStateChanged;
         _refreshSemaphore.Dispose();
+        _actuatorScheduler.Dispose();
         _client.Dispose();
         base.Dispose();
+    }
+
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        await base.StopAsync(cancellationToken);
+        SetReady(false);
+        await _actuatorScheduler.DisposeAsync();
+    }
+
+    private ActuatorCommandTransmissionResult CreateUnavailableResult(int id, ActuatorCommandOptions options, string error)
+    {
+        var now = _timeProvider.GetTimestamp();
+        return new ActuatorCommandTransmissionResult(Guid.NewGuid(), id, options.CommandType,
+            options.MovementGeneration, options.Priority, now, now,
+            new ClientCommandTransmission(false, false, null, null, Error: error),
+            TimeSpan.Zero, TimeSpan.Zero, null, ActuatorCommandOutcome.SessionInvalidated,
+            _actuatorScheduler.QueueDepth, error);
     }
 }

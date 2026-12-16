@@ -28,6 +28,14 @@ Existing timed cover entries can omit `EndpointStrategy`; they continue to use `
 
 To roll back, restore the backup or remove `EndpointStrategy` to return to `TimedStop`. That strategy change marks the estimate uncertain again. Recheck or recalibrate the cover before using intermediate position control. Interrupted movements are restored as uncertain and are never replayed after restart. A manual Stop remains available after reconnect.
 
+### Command spacing and latency settings
+
+`SmartFriends:MinimumCommandIntervalMilliseconds` defaults to `0`, so adding the scheduler does not add a radio spacing delay. Test a nonzero value with representative one-cover and group operations before using it broadly; `2000` ms is an experimental evaluation value, not a validated default. Set it with `SmartFriends__MinimumCommandIntervalMilliseconds` when using environment configuration.
+
+Timed cover entries may add `OpenStartDelayMilliseconds`, `CloseStartDelayMilliseconds`, and `StopDelayMilliseconds`. Omitted or zero values preserve the existing configuration fingerprint. A nonzero per-cover latency change invalidates that cover's saved estimate because the relationship between transmitted commands and estimated physical motion changed. The global command interval does not invalidate estimates: movement clocks use the actual write-completion timestamp after queue and write-semaphore waits.
+
+For rollback, restore the previous `deviceMap.json` or remove the per-cover latency fields, restore the prior global interval (or set it to `0`), and restart. If a changed nonzero per-cover delay alters the fingerprint, recheck and correct or recalibrate the estimate before intermediate movement. Pending actuator commands are discarded on disconnect and are not replayed after restart.
+
 Configure the environment file with the existing SmartFriends account, host, API key and broker settings. The old hardcoded example MQTT password must not be reused. Set a new random `Rest__ApiKey` of at least 32 bytes and update Home Assistant or other REST clients to send it in an Authorization header. Keep the REST listener private or behind a TLS reverse proxy.
 
 ## REST control migration

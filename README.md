@@ -73,6 +73,7 @@ The connection and retry settings below are optional. Defaults are shown:
 | `Mqtt` | `AllowMqtt311ActuatorCommands` | `false` | Opt in to MQTT 3.1/3.1.1 actuator subscriptions despite their retained-command ambiguity. |
 | `SmartFriends` | `CertificateAuthorityPath` | bundled `CA.pem` | Optional manufacturer or operator CA certificate. |
 | `SmartFriends` | `ServerCertificateSha256` | unset | Optional leaf-certificate SHA-256 pin, in addition to chain and hostname validation. |
+| `SmartFriends` | `MinimumCommandIntervalMilliseconds` | `0` | Minimum spacing between actuator write starts; supported range is 0–60,000 ms. |
 
 Reconnect delays increase exponentially up to the configured maximum and include jitter. Connection timeouts are clamped to one second through five minutes; command response timeouts are capped at five minutes; refresh and reconnect intervals are clamped to one second through one hour. MQTT connection failures do not prevent the REST host from starting. The SmartFriends session and MQTT connection recover independently.
 
@@ -82,9 +83,31 @@ The retained availability topic is `{BaseTopic}/bridge/state`. Its payload is `o
 
 Initial startup, MQTT reconnect, successful SmartFriends reconnect, and a `homeassistant/status` birth message with payload `online` trigger a full synchronization. It publishes retained discovery configurations, device attributes, and every known mapped device and subdevice value at QoS 1. Unknown values clear any retained value for that topic; they are not published as fabricated values. A source outage is represented separately by bridge availability. The bridge keeps a local `mqtt-state-topics.json` manifest in `DataPath` so a later authoritative sync can remove retained values for subdevice topics that disappeared while the process was stopped.
 
-The bridge subscribes only to command topics for devices in `deviceMap.json`, plus `homeassistant/status`. It rejects malformed, out-of-map and retained actuator commands, and it does not queue commands while either service is disconnected. MQTT 5 preserves the retained flag for live publications, allowing those commands to be rejected. MQTT 3.1 and 3.1.1 cannot distinguish a live retained command from a fresh command, so actuator subscriptions are disabled by default for those protocol versions. Setting `Mqtt:AllowMqtt311ActuatorCommands=true` restores them with that risk; use MQTT 5 where possible.
+The bridge subscribes only to command topics for devices in `deviceMap.json`, plus `homeassistant/status`. It rejects malformed, out-of-map and retained actuator commands, and it does not accept commands while either service is disconnected. MQTT 5 preserves the retained flag for live publications, allowing those commands to be rejected. MQTT 3.1 and 3.1.1 cannot distinguish a live retained command from a fresh command, so actuator subscriptions are disabled by default for those protocol versions. Setting `Mqtt:AllowMqtt311ActuatorCommands=true` restores them with that risk; use MQTT 5 where possible.
 
-Discovery, attributes, device states, availability, and the Last Will use retained QoS 1 publications. Command subscriptions request QoS 1. A successful command call means the SmartFriends command was transmitted; the protocol does not confirm that a physical device completed the requested action.
+Discovery, attributes, device states, availability, and the Last Will use retained QoS 1 publications. Command subscriptions request QoS 1. Native Session setter calls return after transmission. Timed cover commands may return once accepted into the local bounded scheduler; their REST snapshot and MQTT attributes report `command_dispatch_state` as `queued` until transmission is confirmed. A transmitted command is only a software transport result. SmartFriends does not confirm that a motor physically moved or reached its target.
+
+### Actuator command scheduling and timing
+
+All `SetDeviceValue` actuator writes, including native covers and timed covers, pass through one per-session scheduler. It serializes actuator writes across covers while their motors can move concurrently. Authentication, refresh, and keepalive requests stay on their existing protocol paths and are not held behind the actuator queue. Those requests still share the Client write semaphore, so an already in-flight protocol write can delay the next actuator write; it cannot be preempted safely. The movement clock starts at the Client write-completion timestamp after that semaphore is acquired, never at MQTT/REST receipt or queue admission.
+
+`SmartFriends:MinimumCommandIntervalMilliseconds` defaults to `0` for compatibility and accepts `0` through `60000`. Zero adds no idle delay. A positive value enforces that minimum between actuator write starts, including Stops; priority selects the first eligible slot but does not bypass spacing. Manual and safety Stops have highest priority, deadline-sensitive scheduled Stops follow, and normal movement commands follow them. Stops can move ahead of queued Up/Down commands, but cannot interrupt a write already in progress. Deadline ties are ordered by enqueue sequence. After a bounded run of deadline Stops, one eligible movement is dispatched to prevent normal movement starvation; explicit safety Stops keep priority. A Stop that cannot meet its requested deadline is dispatched at the next eligible slot and its actual write-start lateness is recorded.
+
+The queue holds at most 256 commands. Normal movement admission is capped at 224, leaving 32 slots for Stops. Queued movement commands expire after 30 seconds; Stop commands do not expire. Superseding a cover command, issuing Manual Stop, disconnecting the SmartFriends session, or shutting down cancels its pending movement. No actuator command is replayed after reconnect or restart. If the Stop reserve is exhausted, admission fails explicitly and timed-cover state becomes uncertain; the bridge does not silently drop it. The scheduler records command IDs, device, type, generation, priority, queue depth/wait, write-semaphore wait, write duration, configured spacing, outcome, and Stop deadline lateness in structured logs. The latest timing values are also exposed in timed-cover REST snapshots and MQTT attributes.
+
+`PositionTracking` accepts three optional per-cover delays, all defaulting to zero:
+
+| Setting | Meaning |
+| --- | --- |
+| `OpenStartDelayMilliseconds` | Estimated time from successful Up write completion until opening physically begins. |
+| `CloseStartDelayMilliseconds` | Estimated time from successful Down write completion until closing physically begins. |
+| `StopDelayMilliseconds` | Estimated time from successful Stop write completion until physical motion ends. |
+
+Each accepts 0 through 60,000 ms and applies only to timed covers. These delays are latency estimates, not measured motor feedback, and are separate from physical full-travel durations. Before estimated physical start, position stays at its last supported value. For a timed intermediate move, the bridge requests Stop at estimated physical start plus required travel minus `StopDelayMilliseconds`; a very short request is dispatched as soon as possible after its movement command. Late Stops are dispatched as soon as safely eligible and the final estimate uses the actual write-completion timestamp plus the configured Stop delay. If the outcome or timing is ambiguous, position becomes uncertain rather than being set to the requested target.
+
+For `HardwareEndstop`, startup delay extends the full-travel observation period. The normal endpoint path still does not send Stop. Manual Stop and exceptional safety Stops remain available. Native cover/awning feedback is unchanged and is not passed through timed estimation. The SmartFriends software command echo is not evidence of physical movement.
+
+The global spacing is deliberately `0` by default. An initial production experiment may evaluate about `2000` ms, but no interval is universally suitable for the radio protocol. Calibrate per motor using independently timed full open/close runs under normal load; estimate startup and Stop latency by observing physical motion with an external clock while collecting bridge write timestamps. Do not use SmartFriends command values or MQTT echoes as physical feedback. Compare several single-cover and group runs, then tune the interval and per-cover delays. No motor or radio-latency improvement is claimed from the synthetic software tests.
 
 SmartFriends TLS validates the configured trust chain, certificate validity and `SmartFriends:Host` name against the bundled CA unless another CA file is configured. MQTT TLS uses standard chain, expiration and hostname validation; an explicitly configured private CA or certificate pin supplements validation. There is no insecure TLS bypass. Plain MQTT remains available when `Mqtt:UseSsl=false` is deliberately selected for a trusted network.
 
@@ -134,7 +157,10 @@ For example, a unidirectional Schellenberg roller shutter with tested independen
       "CloseDurationSeconds": 17.72,
       "EndstopMarginSeconds": 1.0,
       "UpdateIntervalMilliseconds": 500,
-      "EndpointStrategy": "HardwareEndstop"
+      "EndpointStrategy": "HardwareEndstop",
+      "OpenStartDelayMilliseconds": 0,
+      "CloseStartDelayMilliseconds": 0,
+      "StopDelayMilliseconds": 0
     }
   }
 ]

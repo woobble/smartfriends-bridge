@@ -6,6 +6,7 @@ Rest__ReadOnly=false
 Rest__AllowLegacyGetCommands=false
 SmartFriends__Host=
 SmartFriends__Port=4300
+SmartFriends__MinimumCommandIntervalMilliseconds=0
 SmartFriends__Username=
 SmartFriends__Password=
 SmartFriends__CertificateAuthorityPath=

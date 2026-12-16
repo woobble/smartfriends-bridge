@@ -358,6 +358,56 @@ public class Client : IClient, IAsyncDisposable
         await SendCommandCore(command, cancellationToken, closeOnCancellation: true);
     }
 
+    public async Task<ClientCommandTransmission> SendCommandWithTiming(
+        CommandBase command,
+        TimeProvider timeProvider,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        SslStream stream;
+        CancellationToken lifetimeToken;
+        try
+        {
+            (stream, lifetimeToken) = GetConnection();
+            if (!command.SkipEnsure && !Connected)
+                return new ClientCommandTransmission(false, false, null, null, Error: "SmartFriends session is not authenticated.");
+        }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException)
+        {
+            return new ClientCommandTransmission(false, false, null, null, Error: exception.Message);
+        }
+
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetimeToken);
+        lock (_stateLock) command.SessionId = _deviceInfo?.SessionId;
+        var json = Serialize(command);
+        _logger.LogDebug("Sending SmartFriends actuator command {CommandName}.", command.Command);
+
+        await _writeSemaphore.WaitAsync(operation.Token);
+        var writeStart = timeProvider.GetTimestamp();
+        try
+        {
+            await stream.WriteAsync(Encoding.UTF8.GetBytes(json), operation.Token);
+            await stream.FlushAsync(operation.Token);
+            return new ClientCommandTransmission(true, true, writeStart, timeProvider.GetTimestamp());
+        }
+        catch (Exception exception) when (exception is IOException or SocketException or ObjectDisposedException)
+        {
+            _logger.LogWarning(exception, "SmartFriends actuator command transmission failed.");
+            CloseOwnedConnection(stream);
+            return new ClientCommandTransmission(true, false, writeStart, timeProvider.GetTimestamp(), true, exception.Message);
+        }
+        catch (OperationCanceledException exception)
+        {
+            CloseOwnedConnection(stream);
+            return new ClientCommandTransmission(true, false, writeStart, timeProvider.GetTimestamp(), true, exception.Message);
+        }
+        finally
+        {
+            _writeSemaphore.Release();
+        }
+    }
+
     private async Task SendCommandCore(CommandBase command, CancellationToken cancellationToken, bool closeOnCancellation)
     {
         ArgumentNullException.ThrowIfNull(command);

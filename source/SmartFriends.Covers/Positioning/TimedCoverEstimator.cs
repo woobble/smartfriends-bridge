@@ -10,14 +10,16 @@ public static class TimedCoverEstimator
         long startTimestamp,
         long currentTimestamp,
         double travelDurationSeconds,
-        TimeProvider timeProvider)
+        TimeProvider timeProvider,
+        double startDelaySeconds = 0)
     {
         ArgumentNullException.ThrowIfNull(timeProvider);
         if (startingPosition == null || direction is not (CoverMotionState.Opening or CoverMotionState.Closing)) return startingPosition;
         if (!double.IsFinite(startingPosition.Value) || startingPosition is < 0 or > 100) return null;
-        if (!double.IsFinite(travelDurationSeconds) || travelDurationSeconds <= 0) return null;
+        if (!double.IsFinite(travelDurationSeconds) || travelDurationSeconds <= 0
+            || !double.IsFinite(startDelaySeconds) || startDelaySeconds < 0) return null;
 
-        var elapsedSeconds = Math.Max(0, timeProvider.GetElapsedTime(startTimestamp, currentTimestamp).TotalSeconds);
+        var elapsedSeconds = Math.Max(0, timeProvider.GetElapsedTime(startTimestamp, currentTimestamp).TotalSeconds - startDelaySeconds);
         var change = elapsedSeconds / travelDurationSeconds * 100;
         return Math.Clamp(direction == CoverMotionState.Opening
             ? startingPosition.Value + change

@@ -1,4 +1,5 @@
 using SmartFriends.Api.Models;
+using SmartFriends.Api;
 
 namespace SmartFriends.Covers.Contracts;
 
@@ -9,5 +10,10 @@ public interface ISmartFriendsCoverSession
     event EventHandler<DeviceValue>? DeviceUpdated;
     event EventHandler<bool>? ReadinessChanged;
     event EventHandler<SmartFriends.Api.SessionStateChangedEventArgs>? StateChanged;
-    Task<bool> SendMovementCommandAsync(int deviceId, string kind, string command, CancellationToken cancellationToken);
+    Task<ActuatorCommandTransmissionResult> SendMovementCommandAsync(
+        int deviceId,
+        string kind,
+        string command,
+        ActuatorCommandOptions options,
+        CancellationToken cancellationToken);
 }

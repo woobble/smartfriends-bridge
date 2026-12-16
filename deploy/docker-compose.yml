@@ -24,6 +24,7 @@ services:
       Rest__AllowLegacyGetCommands: "false"
       SmartFriends__Host: ${SMARTFRIENDS_HOST:?Set SMARTFRIENDS_HOST}
       SmartFriends__Port: ${SMARTFRIENDS_PORT:-4300}
+      SmartFriends__MinimumCommandIntervalMilliseconds: ${SMARTFRIENDS_MINIMUM_COMMAND_INTERVAL_MILLISECONDS:-0}
       SmartFriends__Username: ${SMARTFRIENDS_USERNAME:?Set SMARTFRIENDS_USERNAME}
       SmartFriends__Password: ${SMARTFRIENDS_PASSWORD:?Set SMARTFRIENDS_PASSWORD}
       SmartFriends__CertificateAuthorityPath: ${SMARTFRIENDS_CA_PATH:-}

@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Threading.Channels;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using SmartFriends.Api;
 using SmartFriends.Api.Models;
 using SmartFriends.Covers.Configuration;
 using SmartFriends.Covers.Contracts;
@@ -24,6 +25,7 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
         public CoverMotionState Motion = CoverMotionState.Unknown;
         public CoverPositionConfidence Confidence = CoverPositionConfidence.Unknown;
         public long StartTimestamp;
+        public TimeSpan EstimatedStartDelay;
         public TimeSpan CompletionObservationDuration;
         public MovementTerminationPolicy TerminationPolicy = MovementTerminationPolicy.ScheduledStop;
         public bool MovementCommandTransmissionSucceeded;
@@ -41,6 +43,10 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
         public readonly Dictionary<string, long> ExpectedCommandEchoes = new(StringComparer.OrdinalIgnoreCase);
         public long LastValueTimestamp;
         public int LastCounter;
+        public double? LastCommandQueueWaitMilliseconds;
+        public double? LastClientWriteWaitMilliseconds;
+        public double? LastCommandTransmissionMilliseconds;
+        public double? LastStopDeadlineLatenessMilliseconds;
         public string? LastExternalCommand;
         public readonly List<Task> OperationTasks = [];
     }
@@ -323,6 +329,9 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
             var fullTravelSeconds = endpoint == CoverEndpoint.Open
                 ? runtime.Settings.OpenDurationSeconds
                 : runtime.Settings.CloseDurationSeconds;
+            var startDelay = TimeSpan.FromMilliseconds(endpoint == CoverEndpoint.Open
+                ? runtime.Settings.OpenStartDelayMilliseconds
+                : runtime.Settings.CloseStartDelayMilliseconds);
             var terminationPolicy = usesHardwareEndstop
                 ? MovementTerminationPolicy.HardwareEndstopObservation
                 : MovementTerminationPolicy.ScheduledStop;
@@ -330,8 +339,11 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
                 ? TimeSpan.FromSeconds(fullTravelSeconds)
                 : TimedCoverEstimator.GetTravelDuration(current.Value, target, fullTravelSeconds);
             travel += TimeSpan.FromSeconds(runtime.Settings.EndstopMarginSeconds);
+            travel = terminationPolicy == MovementTerminationPolicy.HardwareEndstopObservation
+                ? travel + startDelay
+                : MaxZero(travel + startDelay - TimeSpan.FromMilliseconds(runtime.Settings.StopDelayMilliseconds));
 
-            return await StartMovementLockedAsync(runtime, motorKind, direction, current, target, travel,
+            return await StartMovementLockedAsync(runtime, motorKind, direction, current, target, travel, startDelay,
                 terminationPolicy, cancellationToken, explicitCalibration);
         }
         finally
@@ -360,6 +372,7 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
             CoverPositionConfidence confidence;
             double? startPosition;
             long startTimestamp;
+            bool commandTransmitted;
             lock (runtime.StateLock)
             {
                 sameTarget = runtime.TargetPosition == target;
@@ -368,6 +381,7 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
                 confidence = runtime.Confidence;
                 startPosition = runtime.StartPosition;
                 startTimestamp = runtime.StartTimestamp;
+                commandTransmitted = runtime.MovementCommandTransmissionSucceeded;
             }
 
             if (confidence is CoverPositionConfidence.Unknown or CoverPositionConfidence.Uncertain) return false;
@@ -385,12 +399,17 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
                 var fullTravel = direction == CoverMotionState.Opening
                     ? runtime.Settings.OpenDurationSeconds
                     : runtime.Settings.CloseDurationSeconds;
-                var duration = TimedCoverEstimator.GetTravelDuration(startPosition.Value, target, fullTravel);
-                if (duration.TotalSeconds <= elapsed)
+                var startDelay = TimeSpan.FromMilliseconds(direction == CoverMotionState.Opening
+                    ? runtime.Settings.OpenStartDelayMilliseconds
+                    : runtime.Settings.CloseStartDelayMilliseconds);
+                var duration = MaxZero(TimedCoverEstimator.GetTravelDuration(startPosition.Value, target, fullTravel)
+                    + startDelay - TimeSpan.FromMilliseconds(runtime.Settings.StopDelayMilliseconds));
+                if (duration.TotalSeconds <= elapsed && commandTransmitted)
                     return await StopLockedAsync(runtime, cancellationToken, shutdown: false);
 
                 double? previousTarget;
                 TimeSpan previousDuration;
+                TimeSpan previousStartDelay;
                 MovementTerminationPolicy previousTerminationPolicy;
                 bool previousCalibrationInProgress;
                 string? previousDiagnostic;
@@ -398,11 +417,13 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
                 {
                     previousTarget = runtime.TargetPosition;
                     previousDuration = runtime.CompletionObservationDuration;
+                    previousStartDelay = runtime.EstimatedStartDelay;
                     previousTerminationPolicy = runtime.TerminationPolicy;
                     previousCalibrationInProgress = runtime.CalibrationInProgress;
                     previousDiagnostic = runtime.Diagnostic;
                     runtime.TargetPosition = target;
                     runtime.CompletionObservationDuration = duration;
+                    runtime.EstimatedStartDelay = startDelay;
                     runtime.TerminationPolicy = MovementTerminationPolicy.ScheduledStop;
                     runtime.CalibrationInProgress = false;
                     runtime.LastUpdated = _timeProvider.GetUtcNow();
@@ -418,6 +439,7 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
                     {
                         runtime.TargetPosition = previousTarget;
                         runtime.CompletionObservationDuration = previousDuration;
+                        runtime.EstimatedStartDelay = previousStartDelay;
                         runtime.TerminationPolicy = previousTerminationPolicy;
                         runtime.CalibrationInProgress = previousCalibrationInProgress;
                         runtime.Diagnostic = previousDiagnostic;
@@ -425,14 +447,21 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
                     throw;
                 }
 
-                RestartMovementTaskLocked(runtime, motorKind);
+                if (commandTransmitted) RestartMovementTaskLocked(runtime, motorKind);
                 RaiseStateChanged(runtime);
                 return true;
             }
 
             var travelDuration = TimedCoverEstimator.GetTravelDuration(current.Value, target,
                 direction == CoverMotionState.Opening ? runtime.Settings.OpenDurationSeconds : runtime.Settings.CloseDurationSeconds);
-            return await StartMovementLockedAsync(runtime, motorKind, direction, current, target, travelDuration,
+            var startDelayMilliseconds = direction == CoverMotionState.Opening
+                ? runtime.Settings.OpenStartDelayMilliseconds
+                : runtime.Settings.CloseStartDelayMilliseconds;
+            var durationFromTransmission = MaxZero(travelDuration
+                + TimeSpan.FromMilliseconds(startDelayMilliseconds)
+                - TimeSpan.FromMilliseconds(runtime.Settings.StopDelayMilliseconds));
+            return await StartMovementLockedAsync(runtime, motorKind, direction, current, target, durationFromTransmission,
+                TimeSpan.FromMilliseconds(startDelayMilliseconds),
                 MovementTerminationPolicy.ScheduledStop, cancellationToken);
         }
         finally
@@ -448,6 +477,7 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
         double? startingPosition,
         double target,
         TimeSpan duration,
+        TimeSpan startDelay,
         MovementTerminationPolicy terminationPolicy,
         CancellationToken cancellationToken,
         bool endstopCalibration = false)
@@ -470,6 +500,7 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
             runtime.Position = startingPosition;
             runtime.TargetPosition = target;
             runtime.StartTimestamp = _timeProvider.GetTimestamp();
+            runtime.EstimatedStartDelay = startDelay;
             runtime.CompletionObservationDuration = duration;
             runtime.TerminationPolicy = terminationPolicy;
             runtime.MovementCommandTransmissionSucceeded = false;
@@ -479,7 +510,7 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
             runtime.LastUpdated = now;
             runtime.Diagnostic = endstopCalibration
                 ? $"Endstop calibration to the {(target == 100 ? "open" : "closed")} endstop is in progress; position remains an estimate."
-                : null;
+                : "Movement command is queued; position timing begins after successful transmission.";
             runtime.LastExternalCommand = null;
         }
 
@@ -501,53 +532,77 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
             return false;
         }
 
-        lock (runtime.StateLock)
-        {
-            runtime.ExpectedCommandEchoes[direction == CoverMotionState.Opening ? "Up" : "Down"] =
-                AddTimestampDuration(_timeProvider.GetTimestamp(), TimeSpan.FromSeconds(30));
-        }
-
-        bool sent;
+        // The request token controls only a queued/transmitting command. Once transmitted,
+        // movement tracking must outlive a disconnected HTTP caller or MQTT handler.
+        var operationCancellation = new CancellationTokenSource();
+        var transmissionCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken, operationCancellation.Token);
+        Task<ActuatorCommandTransmissionResult> transmissionTask;
         try
         {
-            sent = await SendBoundedAsync(runtime.Settings.DeviceId, motorKind,
-                direction == CoverMotionState.Opening ? "Up" : "Down", cancellationToken);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            await MarkUncertainLockedAsync(runtime, "Movement command outcome is ambiguous because the request was cancelled.");
-            throw;
+            transmissionTask = _session.SendMovementCommandAsync(runtime.Settings.DeviceId, motorKind,
+                direction == CoverMotionState.Opening ? "Up" : "Down",
+                new ActuatorCommandOptions(runtime.Settings.DeviceId, "Movement", generation,
+                    ActuatorCommandPriority.Movement, MaximumQueueAge: TimeSpan.FromSeconds(30)),
+                transmissionCancellation.Token);
         }
         catch (Exception exception)
         {
-            _logger.LogWarning(exception, "Timed cover {DeviceId} movement command failed; position is uncertain.", runtime.Settings.DeviceId);
-            sent = false;
-        }
-
-        if (!sent)
-        {
-            await MarkUncertainLockedAsync(runtime, "Movement command was not confirmed by the SmartFriends protocol; the physical outcome is unknown.");
+            transmissionCancellation.Dispose();
+            operationCancellation.Dispose();
+            _logger.LogWarning(exception, "Timed cover {DeviceId} movement could not be queued.", runtime.Settings.DeviceId);
+            await MarkUncertainLockedAsync(runtime, "Movement command could not be queued; the physical outcome is unknown.");
             return false;
         }
 
-        var transmissionCompletedTimestamp = _timeProvider.GetTimestamp();
-        var operationCancellation = new CancellationTokenSource();
-        var operationStarted = false;
+        Task<ActuatorCommandTransmissionResult>? pendingTransmission = transmissionTask;
+        if (transmissionTask.IsCompletedSuccessfully)
+        {
+            var result = transmissionTask.Result;
+            if (!result.Succeeded)
+            {
+                transmissionCancellation.Dispose();
+                operationCancellation.Dispose();
+                await MarkUncertainLockedAsync(runtime,
+                    result.Error ?? "Movement command transmission failed or was ambiguous; the physical outcome is unknown.");
+                return false;
+            }
+            transmissionCancellation.Dispose();
+            lock (runtime.StateLock)
+            {
+                runtime.StartTimestamp = result.Transmission.WriteCompletionTimestamp ?? _timeProvider.GetTimestamp();
+                runtime.MovementCommandTransmissionSucceeded = true;
+                runtime.LastCommandQueueWaitMilliseconds = result.QueueWait.TotalMilliseconds;
+                runtime.LastClientWriteWaitMilliseconds = result.ClientWriteWait.TotalMilliseconds;
+                runtime.LastCommandTransmissionMilliseconds = result.TransmissionDuration.TotalMilliseconds;
+                runtime.LastUpdated = _timeProvider.GetUtcNow();
+                runtime.Diagnostic = endstopCalibration
+                    ? $"Endstop calibration to the {(target == 100 ? "open" : "closed")} endpoint is transmitting; position remains an estimate."
+                    : null;
+                runtime.ExpectedCommandEchoes[direction == CoverMotionState.Opening ? "Up" : "Down"] =
+                    AddTimestampDuration(runtime.StartTimestamp, TimeSpan.FromSeconds(30));
+            }
+            pendingTransmission = null;
+        }
+
         lock (runtime.StateLock)
         {
             if (runtime.Generation == generation && IsMoving(runtime.Motion))
             {
-                runtime.StartTimestamp = transmissionCompletedTimestamp;
-                runtime.MovementCommandTransmissionSucceeded = true;
-                runtime.LastUpdated = _timeProvider.GetUtcNow();
                 runtime.OperationCancellation = operationCancellation;
                 runtime.OperationTasks.RemoveAll(x => x.IsCompleted);
-                runtime.OperationTask = RunMovementAsync(runtime, motorKind, generation, operationCancellation);
+                runtime.OperationTask = RunMovementAsync(runtime, motorKind, generation,
+                    operationCancellation, pendingTransmission,
+                    pendingTransmission == null ? null : transmissionCancellation);
                 runtime.OperationTasks.Add(runtime.OperationTask);
-                operationStarted = true;
+            }
+            else
+            {
+                operationCancellation.Cancel();
+                operationCancellation.Dispose();
+                transmissionCancellation.Dispose();
             }
         }
-        if (!operationStarted) operationCancellation.Dispose();
         RaiseStateChanged(runtime);
         return true;
     }
@@ -606,11 +661,70 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
         RaiseStateChanged(runtime);
     }
 
-    private async Task RunMovementAsync(Runtime runtime, string motorKind, long generation, CancellationTokenSource operationCancellation)
+    private async Task RunMovementAsync(
+        Runtime runtime,
+        string motorKind,
+        long generation,
+        CancellationTokenSource operationCancellation,
+        Task<ActuatorCommandTransmissionResult>? initialTransmission = null,
+        CancellationTokenSource? transmissionCancellation = null)
     {
         var cancellationToken = operationCancellation.Token;
         try
         {
+            if (initialTransmission != null)
+            {
+                ActuatorCommandTransmissionResult result;
+                try { result = await initialTransmission; }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    await MarkUncertainForGenerationAsync(runtime, generation,
+                        "Movement transmission was cancelled with an ambiguous physical outcome.");
+                    return;
+                }
+                finally { transmissionCancellation?.Dispose(); }
+                if (!result.Succeeded)
+                {
+                    var diagnostic = result.Outcome switch
+                    {
+                        ActuatorCommandOutcome.QueueFull => "Movement command queue is full; the movement was not transmitted.",
+                        ActuatorCommandOutcome.Expired => "Movement command expired in the queue before transmission.",
+                        ActuatorCommandOutcome.SessionInvalidated => "SmartFriends disconnected before the queued movement was transmitted.",
+                        ActuatorCommandOutcome.Cancelled => "Movement command was cancelled before transmission.",
+                        _ => "Movement command transmission failed or was ambiguous; the physical outcome is unknown."
+                    };
+                    await MarkUncertainForGenerationAsync(runtime, generation, diagnostic);
+                    return;
+                }
+
+                var accepted = false;
+                await runtime.Gate.WaitAsync(cancellationToken);
+                try
+                {
+                    lock (runtime.StateLock)
+                    {
+                        if (runtime.Generation == generation && IsMoving(runtime.Motion))
+                        {
+                            runtime.StartTimestamp = result.Transmission.WriteCompletionTimestamp ?? _timeProvider.GetTimestamp();
+                            runtime.MovementCommandTransmissionSucceeded = true;
+                            runtime.LastCommandQueueWaitMilliseconds = result.QueueWait.TotalMilliseconds;
+                            runtime.LastClientWriteWaitMilliseconds = result.ClientWriteWait.TotalMilliseconds;
+                            runtime.LastCommandTransmissionMilliseconds = result.TransmissionDuration.TotalMilliseconds;
+                            runtime.LastUpdated = _timeProvider.GetUtcNow();
+                            runtime.Diagnostic = runtime.CalibrationInProgress
+                                ? $"Endstop calibration to the {(runtime.TargetPosition == 100 ? "open" : "closed")} endpoint is transmitting; position remains an estimate."
+                                : null;
+                            runtime.ExpectedCommandEchoes[runtime.Motion == CoverMotionState.Opening ? "Up" : "Down"] =
+                                AddTimestampDuration(runtime.StartTimestamp, TimeSpan.FromSeconds(30));
+                            accepted = true;
+                        }
+                    }
+                }
+                finally { runtime.Gate.Release(); }
+                if (!accepted) return;
+                RaiseStateChanged(runtime);
+            }
+
             while (!cancellationToken.IsCancellationRequested)
             {
                 TimeSpan delay;
@@ -663,7 +777,11 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            // Superseded by a newer command, a SmartFriends disconnection, or shutdown.
+            bool stillCurrent;
+            lock (runtime.StateLock) stillCurrent = runtime.Generation == generation && IsMoving(runtime.Motion);
+            if (stillCurrent)
+                await MarkUncertainForGenerationAsync(runtime, generation,
+                    "Movement tracking was cancelled; the final physical position is uncertain.");
         }
         catch (Exception exception)
         {
@@ -686,21 +804,26 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
 
     private async Task<bool> CompleteMovementAsync(Runtime runtime, string motorKind, long generation, CancellationToken cancellationToken)
     {
+        Task<ActuatorCommandTransmissionResult>? stopTask = null;
+        var target = 0d;
+        using var stopTimeout = new CancellationTokenSource(TimeSpan.FromMinutes(5), _timeProvider);
+        using var stopCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stopTimeout.Token);
         await runtime.Gate.WaitAsync(cancellationToken);
         try
         {
-            double? target;
             MovementTerminationPolicy terminationPolicy;
+            long requestedStopDeadline;
             lock (runtime.StateLock)
             {
                 if (runtime.Generation != generation || !IsMoving(runtime.Motion)) return true;
                 var elapsed = Math.Max(0, _timeProvider.GetElapsedTime(runtime.StartTimestamp).TotalSeconds);
                 if (elapsed < runtime.CompletionObservationDuration.TotalSeconds) return false;
-                target = runtime.TargetPosition;
+                target = runtime.TargetPosition ?? double.NaN;
                 terminationPolicy = runtime.TerminationPolicy;
+                requestedStopDeadline = AddTimestampDuration(runtime.StartTimestamp, runtime.CompletionObservationDuration);
             }
 
-            if (target == null)
+            if (!double.IsFinite(target))
             {
                 await MarkUncertainLockedAsync(runtime, "Movement completed without a persisted target; position is uncertain.");
                 return true;
@@ -714,26 +837,63 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
                     return true;
                 }
 
-                return await CompleteHardwareEndstopObservationAsync(runtime, motorKind, generation, target.Value);
+                return await CompleteHardwareEndstopObservationAsync(runtime, motorKind, generation, target);
             }
 
-            return await CompleteScheduledStopAsync(runtime, motorKind, generation, target.Value);
+            lock (runtime.StateLock)
+            {
+                if (runtime.Generation != generation || !IsMoving(runtime.Motion)) return true;
+                runtime.Position = EstimateCurrentPositionLocked(runtime);
+                runtime.LastUpdated = _timeProvider.GetUtcNow();
+            }
+            try
+            {
+                await PersistAsync(runtime, CancellationToken.None, allowReplaceCorrupt: true);
+            }
+            catch (Exception exception)
+            {
+                _logger.LogError(exception, "Unable to persist timed cover {DeviceId} before scheduled Stop; sending Stop for safety.", runtime.Settings.DeviceId);
+            }
+
+            stopTask = _session.SendMovementCommandAsync(runtime.Settings.DeviceId, motorKind, "Stop",
+                new ActuatorCommandOptions(runtime.Settings.DeviceId, "ScheduledStop", generation,
+                    ActuatorCommandPriority.DeadlineStop,
+                    RequestedDispatchDeadlineTimestamp: requestedStopDeadline),
+                stopCancellation.Token);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            // The operation was superseded before its scheduled Stop acquired the command gate.
             return true;
         }
         catch (Exception exception)
         {
-            _logger.LogError(exception, "Timed cover {DeviceId} movement completion failed; position is uncertain.", runtime.Settings.DeviceId);
-            MarkUncertainForGenerationLocked(runtime, generation, "Movement completion could not be confirmed.");
+            _logger.LogError(exception, "Timed cover {DeviceId} could not queue its scheduled Stop.", runtime.Settings.DeviceId);
+            MarkUncertainForGenerationLocked(runtime, generation, "Scheduled Stop could not be queued; the final position and physical movement are uncertain.");
             return true;
         }
         finally
         {
             runtime.Gate.Release();
         }
+
+        if (stopTask == null) return true;
+        ActuatorCommandTransmissionResult transmissionResult;
+        try { transmissionResult = await stopTask.WaitAsync(cancellationToken); }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Superseded while the scheduled Stop was queued; its cancellation token prevents later dispatch.
+            return true;
+        }
+
+        await runtime.Gate.WaitAsync(CancellationToken.None);
+        try { return await CompleteScheduledStopAsync(runtime, generation, target, transmissionResult); }
+        catch (Exception exception)
+        {
+            _logger.LogError(exception, "Timed cover {DeviceId} scheduled Stop completion failed; position is uncertain.", runtime.Settings.DeviceId);
+            MarkUncertainForGenerationLocked(runtime, generation, "Scheduled Stop completion could not be confirmed.");
+            return true;
+        }
+        finally { runtime.Gate.Release(); }
     }
 
     private async Task<bool> CompleteHardwareEndstopObservationAsync(Runtime runtime, string motorKind, long generation, double target)
@@ -808,44 +968,64 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
         return true;
     }
 
-    private async Task<bool> CompleteScheduledStopAsync(Runtime runtime, string motorKind, long generation, double target)
+    private async Task<bool> CompleteScheduledStopAsync(
+        Runtime runtime,
+        long generation,
+        double target,
+        ActuatorCommandTransmissionResult result)
     {
+        bool calibrationCompleted;
+        double? achievedPosition = null;
         lock (runtime.StateLock)
         {
             if (runtime.Generation != generation || !IsMoving(runtime.Motion)) return true;
-            runtime.Position = EstimateCurrentPositionLocked(runtime);
-            runtime.LastUpdated = _timeProvider.GetUtcNow();
-            runtime.ExpectedCommandEchoes["Stop"] = AddTimestampDuration(_timeProvider.GetTimestamp(), TimeSpan.FromSeconds(30));
-        }
-
-        try
-        {
-            await PersistAsync(runtime, CancellationToken.None, allowReplaceCorrupt: true);
-        }
-        catch (Exception exception)
-        {
-            _logger.LogError(exception, "Unable to persist timed cover {DeviceId} before scheduled Stop; sending Stop for safety.", runtime.Settings.DeviceId);
-        }
-
-        var sent = await SendBoundedAsync(runtime.Settings.DeviceId, motorKind, "Stop", CancellationToken.None);
-        lock (runtime.StateLock)
-        {
-            if (runtime.Generation != generation) return true;
-            var calibrationCompleted = runtime.CalibrationInProgress && sent;
+            calibrationCompleted = runtime.CalibrationInProgress && result.Succeeded;
+            if (result.Succeeded)
+            {
+                var stopReference = result.Transmission.WriteCompletionTimestamp ?? _timeProvider.GetTimestamp();
+                var estimatedPhysicalStop = AddTimestampDuration(stopReference,
+                    TimeSpan.FromMilliseconds(runtime.Settings.StopDelayMilliseconds));
+                var fullTravel = runtime.Motion == CoverMotionState.Opening
+                    ? runtime.Settings.OpenDurationSeconds
+                    : runtime.Settings.CloseDurationSeconds;
+                achievedPosition = TimedCoverEstimator.EstimatePosition(runtime.StartPosition, runtime.Motion,
+                    runtime.StartTimestamp, estimatedPhysicalStop, fullTravel, _timeProvider,
+                    runtime.EstimatedStartDelay.TotalSeconds);
+                if (achievedPosition == null && runtime.StartPosition == null && (target is 0 or 100)
+                    && _timeProvider.GetElapsedTime(runtime.StartTimestamp, estimatedPhysicalStop).TotalSeconds
+                        >= fullTravel + runtime.EstimatedStartDelay.TotalSeconds)
+                {
+                    achievedPosition = target;
+                }
+            }
+            runtime.Position = achievedPosition ?? EstimateCurrentPositionLocked(runtime);
             runtime.TargetPosition = null;
             runtime.StartPosition = null;
-            runtime.Position = target;
-            runtime.Motion = sent
-                ? target == 100 ? CoverMotionState.Open : target == 0 ? CoverMotionState.Closed : CoverMotionState.Stopped
-                : CoverMotionState.Uncertain;
-            runtime.Confidence = sent ? CoverPositionConfidence.Estimated : CoverPositionConfidence.Uncertain;
+            runtime.Motion = !result.Succeeded || achievedPosition == null
+                ? CoverMotionState.Uncertain
+                : achievedPosition <= 0.0001 ? CoverMotionState.Closed
+                : achievedPosition >= 99.9999 ? CoverMotionState.Open
+                : CoverMotionState.Stopped;
+            runtime.Confidence = runtime.Motion == CoverMotionState.Uncertain
+                ? CoverPositionConfidence.Uncertain
+                : CoverPositionConfidence.Estimated;
             if (calibrationCompleted) runtime.LastEndstopCalibration = _timeProvider.GetUtcNow();
             runtime.CalibrationInProgress = false;
             runtime.MovementCommandTransmissionSucceeded = false;
             runtime.TerminationPolicy = MovementTerminationPolicy.ScheduledStop;
-            runtime.Diagnostic = sent
-                ? null
-                : "Scheduled Stop command outcome is ambiguous; physical movement may have continued.";
+            runtime.LastStopDeadlineLatenessMilliseconds = result.DeadlineLateness?.TotalMilliseconds;
+            runtime.LastCommandQueueWaitMilliseconds = result.QueueWait.TotalMilliseconds;
+            runtime.LastClientWriteWaitMilliseconds = result.ClientWriteWait.TotalMilliseconds;
+            runtime.LastCommandTransmissionMilliseconds = result.TransmissionDuration.TotalMilliseconds;
+            runtime.ExpectedCommandEchoes["Stop"] = AddTimestampDuration(
+                result.Transmission.WriteCompletionTimestamp ?? _timeProvider.GetTimestamp(), TimeSpan.FromSeconds(30));
+            runtime.Diagnostic = !result.Succeeded
+                ? $"Scheduled Stop outcome is {result.Outcome}; physical movement may have continued."
+                : achievedPosition == null
+                    ? "Scheduled Stop was transmitted, but the resulting position could not be estimated."
+                    : result.DeadlineLateness is { } lateness && lateness > TimeSpan.Zero
+                        ? $"Scheduled Stop was {lateness.TotalMilliseconds:F0} ms late; position uses the configured latency estimate."
+                        : null;
             runtime.LastUpdated = _timeProvider.GetUtcNow();
         }
 
@@ -882,12 +1062,14 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
     {
         var wasMoving = false;
         var currentMotion = CoverMotionState.Unknown;
+        long movementGeneration;
         string? motorKind;
         lock (runtime.StateLock)
         {
             wasMoving = IsMoving(runtime.Motion);
             currentMotion = runtime.Motion;
             motorKind = runtime.MotorKind;
+            movementGeneration = runtime.Generation;
         }
 
         if (!wasMoving)
@@ -899,7 +1081,8 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
 
             lock (runtime.StateLock)
                 runtime.ExpectedCommandEchoes["Stop"] = AddTimestampDuration(_timeProvider.GetTimestamp(), TimeSpan.FromSeconds(30));
-            var stopped = await SendBoundedAsync(runtime.Settings.DeviceId, motorKind, "Stop", cancellationToken);
+            var stopped = await SendBoundedAsync(runtime.Settings.DeviceId, motorKind, "Stop", cancellationToken,
+                movementGeneration);
             lock (runtime.StateLock)
             {
                 runtime.Motion = CoverMotionState.Uncertain;
@@ -926,6 +1109,7 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
         lock (runtime.StateLock)
         {
             runtime.Generation++;
+            movementGeneration = runtime.Generation;
             runtime.Position = position;
             runtime.StartPosition = null;
             runtime.TargetPosition = null;
@@ -948,7 +1132,11 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
         var sent = false;
         if (motorKind != null && _session.Ready)
         {
-            try { sent = await SendBoundedAsync(runtime.Settings.DeviceId, motorKind, "Stop", cancellationToken); }
+            try
+            {
+                sent = await SendBoundedAsync(runtime.Settings.DeviceId, motorKind, "Stop", cancellationToken,
+                movementGeneration);
+            }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
                 _logger.LogWarning(exception, "Best-effort Stop failed for timed cover {DeviceId}.", runtime.Settings.DeviceId);
@@ -1345,13 +1533,25 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
         }
     }
 
-    private async Task<bool> SendBoundedAsync(int deviceId, string motorKind, string command, CancellationToken cancellationToken)
+    private async Task<bool> SendBoundedAsync(
+        int deviceId,
+        string motorKind,
+        string command,
+        CancellationToken cancellationToken,
+        long movementGeneration = 0)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(5));
         try
         {
-            return await _session.SendMovementCommandAsync(deviceId, motorKind, command, timeout.Token);
+            var isStop = string.Equals(command, "Stop", StringComparison.OrdinalIgnoreCase);
+            var options = new ActuatorCommandOptions(deviceId,
+                isStop ? "ManualStop" : "Movement",
+                MovementGeneration: movementGeneration,
+                Priority: isStop ? ActuatorCommandPriority.SafetyStop : ActuatorCommandPriority.Movement,
+                MaximumQueueAge: TimeSpan.FromSeconds(30));
+            return (await _session.SendMovementCommandAsync(deviceId, motorKind, command,
+                options, timeout.Token)).Succeeded;
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -1433,7 +1633,19 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
             var position = IsMoving(runtime.Motion) ? EstimateCurrentPositionLocked(runtime) : runtime.Position;
             return new TimedCoverSnapshot(runtime.Settings.DeviceId, position, runtime.Motion, runtime.Confidence,
                 runtime.TargetPosition, TravelTimesConfigured: true, runtime.LastPositionCorrection,
-                runtime.LastEndstopCalibration, runtime.Diagnostic, runtime.LastUpdated);
+                runtime.LastEndstopCalibration, runtime.Diagnostic, runtime.LastUpdated)
+            {
+                CommandDispatchState = IsMoving(runtime.Motion)
+                    ? runtime.MovementCommandTransmissionSucceeded ? "Transmitted" : "Queued"
+                    : "Idle",
+                CommandQueueWaitMilliseconds = runtime.LastCommandQueueWaitMilliseconds,
+                ClientWriteWaitMilliseconds = runtime.LastClientWriteWaitMilliseconds,
+                CommandTransmissionMilliseconds = runtime.LastCommandTransmissionMilliseconds,
+                StopDeadlineLatenessMilliseconds = runtime.LastStopDeadlineLatenessMilliseconds,
+                OpenStartDelayMilliseconds = runtime.Settings.OpenStartDelayMilliseconds,
+                CloseStartDelayMilliseconds = runtime.Settings.CloseStartDelayMilliseconds,
+                StopDelayMilliseconds = runtime.Settings.StopDelayMilliseconds
+            };
         }
     }
 
@@ -1457,8 +1669,11 @@ public sealed class TimedCoverCoordinator : IHostedService, ITimedCoverService, 
         return TimedCoverEstimator.EstimatePosition(runtime.StartPosition, runtime.Motion, runtime.StartTimestamp,
             _timeProvider.GetTimestamp(), runtime.Motion == CoverMotionState.Opening
                 ? runtime.Settings.OpenDurationSeconds
-                : runtime.Settings.CloseDurationSeconds, _timeProvider) ?? runtime.Position;
+                : runtime.Settings.CloseDurationSeconds, _timeProvider,
+            runtime.EstimatedStartDelay.TotalSeconds) ?? runtime.Position;
     }
+
+    private static TimeSpan MaxZero(TimeSpan value) => value < TimeSpan.Zero ? TimeSpan.Zero : value;
 
     private static bool IsMoving(CoverMotionState state) => state is CoverMotionState.Opening or CoverMotionState.Closing;
     private static bool IsValidPosition(double position) => double.IsFinite(position) && position is >= 0 and <= 100;

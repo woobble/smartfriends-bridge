@@ -50,6 +50,9 @@ public sealed record TimedCoverSettings(
     double EndstopMarginSeconds,
     int UpdateIntervalMilliseconds,
     CoverEndpointStrategy EndpointStrategy,
+    int OpenStartDelayMilliseconds,
+    int CloseStartDelayMilliseconds,
+    int StopDelayMilliseconds,
     string ConfigurationFingerprint);
 
 public sealed record CoverDeviceConfiguration(
@@ -73,4 +76,14 @@ public sealed record TimedCoverSnapshot(
     DateTimeOffset? LastPositionCorrection,
     DateTimeOffset? LastEndstopCalibration,
     string? Diagnostic,
-    DateTimeOffset LastUpdated);
+    DateTimeOffset LastUpdated)
+{
+    public string CommandDispatchState { get; init; } = "Idle";
+    public double? CommandQueueWaitMilliseconds { get; init; }
+    public double? ClientWriteWaitMilliseconds { get; init; }
+    public double? CommandTransmissionMilliseconds { get; init; }
+    public double? StopDeadlineLatenessMilliseconds { get; init; }
+    public int OpenStartDelayMilliseconds { get; init; }
+    public int CloseStartDelayMilliseconds { get; init; }
+    public int StopDelayMilliseconds { get; init; }
+}

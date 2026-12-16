@@ -678,6 +678,14 @@ public sealed class MqttClient : IAsyncDisposable
             ["target_position"] = state.TargetPosition,
             ["last_position_correction"] = state.LastPositionCorrection,
             ["last_endstop_calibration"] = state.LastEndstopCalibration,
+            ["command_dispatch_state"] = state.CommandDispatchState,
+            ["command_queue_wait_ms"] = state.CommandQueueWaitMilliseconds,
+            ["client_write_wait_ms"] = state.ClientWriteWaitMilliseconds,
+            ["command_transmission_ms"] = state.CommandTransmissionMilliseconds,
+            ["stop_deadline_lateness_ms"] = state.StopDeadlineLatenessMilliseconds,
+            ["open_start_delay_ms"] = state.OpenStartDelayMilliseconds,
+            ["close_start_delay_ms"] = state.CloseStartDelayMilliseconds,
+            ["stop_delay_ms"] = state.StopDelayMilliseconds,
             ["diagnostic"] = state.Diagnostic,
             ["last_updated"] = state.LastUpdated
         };

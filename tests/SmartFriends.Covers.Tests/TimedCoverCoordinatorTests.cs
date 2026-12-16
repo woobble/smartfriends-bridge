@@ -40,6 +40,53 @@ public sealed class TimedCoverCoordinatorTests
     }
 
     [Fact]
+    public async Task ConcurrentHeterogeneousCoversKeepIndependentTravelAndLatencyModels()
+    {
+        using var directory = new TemporaryDirectory();
+        var settings = new (int Id, double Open, double Close, int StartDelay, string Strategy)[]
+        {
+            (100, 10, 14, 500, "HardwareEndstop"),
+            (101, 20, 22, 1_000, "TimedStop"),
+            (102, 8, 11, 0, "HardwareEndstop"),
+            (103, 12, 16, 2_000, "TimedStop"),
+            (104, 25, 30, 250, "HardwareEndstop")
+        };
+        var entries = new JArray(settings.Select(item => new JObject
+        {
+            ["Id"] = item.Id,
+            ["Type"] = "cover",
+            ["PositionTracking"] = new JObject
+            {
+                ["Mode"] = "Timed",
+                ["OpenDurationSeconds"] = item.Open,
+                ["CloseDurationSeconds"] = item.Close,
+                ["EndstopMarginSeconds"] = 0,
+                ["UpdateIntervalMilliseconds"] = 500,
+                ["EndpointStrategy"] = item.Strategy,
+                ["OpenStartDelayMilliseconds"] = item.StartDelay
+            }
+        }));
+        File.WriteAllText(Path.Combine(directory.Path, CoverConfigurationLoader.DeviceMapFile), entries.ToString());
+
+        var time = new ManualTimeProvider();
+        var session = new FakeCoverSession(settings.Select(x => x.Id));
+        await using var coordinator = CreateCoordinator(directory.Path, session, time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.All(await Task.WhenAll(settings.Select(item =>
+            coordinator.CorrectPositionAsync(item.Id, 0, TestContext.Current.CancellationToken))), Assert.True);
+        Assert.All(await Task.WhenAll(settings.Select(item =>
+            coordinator.HandleCommandAsync(item.Id, null, "Up", TestContext.Current.CancellationToken))), Assert.True);
+
+        time.Advance(TimeSpan.FromSeconds(2));
+
+        var expectedPositions = new[] { 15d, 5d, 25d, 0d, 7d };
+        for (var index = 0; index < settings.Length; index++)
+            Assert.Equal(expectedPositions[index], coordinator.GetState(settings[index].Id)!.Position!.Value, precision: 6);
+        Assert.All(settings, item => Assert.Equal(CoverPositionConfidence.Estimated, coordinator.GetState(item.Id)!.Confidence));
+        Assert.Equal(5, session.Commands.Count(x => x.Command == "Up"));
+    }
+
+    [Fact]
     public async Task TargetChangeExtendsTheSameMovementWithoutAnObsoleteScheduledStop()
     {
         using var directory = new TemporaryDirectory();
@@ -63,6 +110,7 @@ public sealed class TimedCoverCoordinatorTests
 
         time.Advance(TimeSpan.FromSeconds(5));
         await WaitUntilAsync(() => session.Commands.Any(x => x.Command == "Stop"));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Stopped);
         Assert.Equal(CoverMotionState.Stopped, coordinator.GetState(100)!.Motion);
         Assert.Equal(80, coordinator.GetState(100)!.Position);
 
@@ -93,6 +141,114 @@ public sealed class TimedCoverCoordinatorTests
         time.Advance(TimeSpan.FromSeconds(2));
         Assert.Equal(30, coordinator.GetState(100)!.Position);
         Assert.Equal(["Up", "Down"], session.Commands.Select(x => x.Command).ToArray());
+    }
+
+    [Fact]
+    public async Task StartDelayPausesEstimationAndStopLatencyUsesActualStopCompletion()
+    {
+        using var directory = new TemporaryDirectory();
+        WriteMap(directory.Path, [100], openSeconds: 10, closeSeconds: 12,
+            openStartDelayMilliseconds: 1_000, stopDelayMilliseconds: 1_000);
+        var time = new ManualTimeProvider();
+        var session = new FakeCoverSession([100])
+        {
+            SendHandler = (deviceId, kind, command, _) =>
+            {
+                if (command == "Stop") time.Advance(TimeSpan.FromSeconds(2));
+                return Task.FromResult(true);
+            }
+        };
+        await using var coordinator = CreateCoordinator(directory.Path, session, time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.True(await coordinator.CorrectPositionAsync(100, 0, TestContext.Current.CancellationToken));
+        Assert.True(await coordinator.HandleCommandAsync(100, "position", "50", TestContext.Current.CancellationToken));
+
+        time.Advance(TimeSpan.FromMilliseconds(999));
+        Assert.Equal(0, coordinator.GetState(100)!.Position);
+        time.Advance(TimeSpan.FromMilliseconds(1_001));
+        Assert.Equal(10, coordinator.GetState(100)!.Position);
+        time.Advance(TimeSpan.FromSeconds(3));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Stopped);
+
+        Assert.Equal(70, coordinator.GetState(100)!.Position);
+        Assert.Equal(0, coordinator.GetState(100)!.StopDeadlineLatenessMilliseconds);
+        Assert.Contains(session.Commands, x => x.Command == "Stop");
+    }
+
+    [Fact]
+    public async Task HardwareEndstopObservationIncludesConfiguredStartupDelayAndSendsNoStop()
+    {
+        using var directory = new TemporaryDirectory();
+        WriteMap(directory.Path, [100], openSeconds: 3, endpointStrategy: "HardwareEndstop",
+            openStartDelayMilliseconds: 2_000);
+        var time = new ManualTimeProvider();
+        var session = new FakeCoverSession([100]);
+        await using var coordinator = CreateCoordinator(directory.Path, session, time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Open", TestContext.Current.CancellationToken));
+        time.Advance(TimeSpan.FromSeconds(3));
+        Assert.Equal(CoverMotionState.Opening, coordinator.GetState(100)!.Motion);
+        Assert.Null(coordinator.GetState(100)!.Position);
+        time.Advance(TimeSpan.FromSeconds(2));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Open);
+        Assert.Equal(100, coordinator.GetState(100)!.Position);
+        Assert.DoesNotContain(session.Commands, x => x.Command == "Stop");
+    }
+
+    [Fact]
+    public async Task ManualStopCancelsAnUntransmittedQueuedMovementAndTransmitsStop()
+    {
+        using var directory = new TemporaryDirectory();
+        WriteMap(directory.Path, [100], endpointStrategy: "HardwareEndstop");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var session = new FakeCoverSession([100])
+        {
+            SendHandler = async (_, _, command, token) =>
+            {
+                if (command == "Up")
+                {
+                    entered.TrySetResult();
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                }
+                return true;
+            }
+        };
+        await using var coordinator = CreateCoordinator(directory.Path, session, new ManualTimeProvider());
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Open", TestContext.Current.CancellationToken));
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
+        Assert.Equal("Queued", coordinator.GetState(100)!.CommandDispatchState);
+
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Stop", TestContext.Current.CancellationToken));
+
+        Assert.Equal(["Up", "Stop"], session.Commands.Select(x => x.Command).ToArray());
+        Assert.Equal(CoverMotionState.Uncertain, coordinator.GetState(100)!.Motion);
+        Assert.Equal(CoverPositionConfidence.Uncertain, coordinator.GetState(100)!.Confidence);
+    }
+
+    [Fact]
+    public async Task RequestCancellationAfterTransmissionDoesNotCancelMovementTrackingOrScheduledStop()
+    {
+        using var directory = new TemporaryDirectory();
+        WriteMap(directory.Path, [100], openSeconds: 1, closeSeconds: 1);
+        var time = new ManualTimeProvider();
+        var session = new FakeCoverSession([100]);
+        await using var coordinator = CreateCoordinator(directory.Path, session, time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.True(await coordinator.CorrectPositionAsync(100, 0, TestContext.Current.CancellationToken));
+
+        using var request = new CancellationTokenSource();
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Open", request.Token));
+        request.Cancel();
+        Assert.Equal(CoverMotionState.Opening, coordinator.GetState(100)!.Motion);
+
+        time.Advance(TimeSpan.FromSeconds(1));
+        await WaitUntilAsync(() => session.Commands.Any(x => x.Command == "Stop"));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Open);
+        Assert.Equal(["Up", "Stop"], session.Commands.Select(x => x.Command).ToArray());
+        Assert.Equal(CoverPositionConfidence.Estimated, coordinator.GetState(100)!.Confidence);
     }
 
     [Fact]
@@ -476,11 +632,18 @@ public sealed class TimedCoverCoordinatorTests
         Assert.DoesNotContain(session.Commands, x => x.Command == "Stop");
         Assert.True(await coordinator.CorrectPositionAsync(100, 50, TestContext.Current.CancellationToken));
         Assert.True(await coordinator.HandleCommandAsync(100, null, "Close", TestContext.Current.CancellationToken));
+        Assert.Equal(CoverMotionState.Closing, coordinator.GetState(100)!.Motion);
         time.Advance(TimeSpan.FromSeconds(13));
         await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Closed);
         Assert.Equal(0, coordinator.GetState(100)!.Position);
         Assert.DoesNotContain(session.Commands, x => x.Command == "Stop");
-        var persisted = await new PositionStateStore(directory.Path, NullLogger.Instance).LoadAsync(TestContext.Current.CancellationToken);
+        var stateStore = new PositionStateStore(directory.Path, NullLogger.Instance);
+        CoverStateLoadResult persisted = await stateStore.LoadAsync(TestContext.Current.CancellationToken);
+        await WaitUntilAsync(async () =>
+        {
+            persisted = await stateStore.LoadAsync(TestContext.Current.CancellationToken);
+            return persisted.Devices.TryGetValue(100, out var saved) && saved.Motion == CoverMotionState.Closed;
+        });
         Assert.Equal(CoverMotionState.Closed, persisted.Devices[100].Motion);
         Assert.Equal(CoverPositionConfidence.Estimated, persisted.Devices[100].Confidence);
         Assert.Null(persisted.Devices[100].TargetPosition);
@@ -724,9 +887,10 @@ public sealed class TimedCoverCoordinatorTests
         await cancelCoordinator.StartAsync(TestContext.Current.CancellationToken);
         using var cancellation = new CancellationTokenSource();
         var request = cancelCoordinator.HandleCommandAsync(100, null, "Down", cancellation.Token);
+        Assert.True(await request);
         await enteredTransmission.Task.WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
         cancellation.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
+        await WaitUntilAsync(() => cancelCoordinator.GetState(100)!.Motion == CoverMotionState.Uncertain);
 
         Assert.Equal(CoverMotionState.Uncertain, cancelCoordinator.GetState(100)!.Motion);
         Assert.Null(cancelCoordinator.GetState(100)!.Position);
@@ -833,10 +997,34 @@ public sealed class TimedCoverCoordinatorTests
         Assert.Equal(CoverPositionConfidence.Estimated, legacyCoordinator.GetState(100)!.Confidence);
     }
 
-    private static TimedCoverCoordinator CreateCoordinator(string dataPath, FakeCoverSession session, TimeProvider time) =>
-        new(session, new PositionStateStore(dataPath, NullLogger.Instance),
+    [Fact]
+    public async Task ChangingNonzeroLatencySettingsInvalidatesSavedPositionEstimates()
+    {
+        using var directory = new TemporaryDirectory();
+        WriteMap(directory.Path, [100], openSeconds: 10, closeSeconds: 12);
+        var priorSettings = new CoverConfigurationLoader(NullLogger.Instance).Load(directory.Path)[100].TimedSettings!;
+        await new PositionStateStore(directory.Path, NullLogger.Instance).SaveAsync(100,
+            new PersistedCoverState(65, CoverMotionState.Stopped, CoverPositionConfidence.Estimated,
+                null, null, null, DateTimeOffset.UnixEpoch), priorSettings.ConfigurationFingerprint,
+            TestContext.Current.CancellationToken);
+
+        WriteMap(directory.Path, [100], openSeconds: 10, closeSeconds: 12,
+            openStartDelayMilliseconds: 300, stopDelayMilliseconds: 150);
+        await using var coordinator = CreateCoordinator(directory.Path, new FakeCoverSession([100]), new ManualTimeProvider());
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(65, coordinator.GetState(100)!.Position);
+        Assert.Equal(CoverMotionState.Uncertain, coordinator.GetState(100)!.Motion);
+        Assert.Equal(CoverPositionConfidence.Uncertain, coordinator.GetState(100)!.Confidence);
+    }
+
+    private static TimedCoverCoordinator CreateCoordinator(string dataPath, FakeCoverSession session, TimeProvider time)
+    {
+        session.TimeProvider = time;
+        return new TimedCoverCoordinator(session, new PositionStateStore(dataPath, NullLogger.Instance),
             new CoverConfigurationLoader(NullLogger.Instance), dataPath,
             NullLogger<TimedCoverCoordinator>.Instance, time);
+    }
 
     private static void WriteMap(
         string dataPath,
@@ -844,7 +1032,10 @@ public sealed class TimedCoverCoordinatorTests
         double openSeconds = 10,
         double closeSeconds = 12,
         string? endpointStrategy = null,
-        double endstopMarginSeconds = 0)
+        double endstopMarginSeconds = 0,
+        int openStartDelayMilliseconds = 0,
+        int closeStartDelayMilliseconds = 0,
+        int stopDelayMilliseconds = 0)
     {
         var entries = new JArray(ids.Select(id => new JObject
         {
@@ -857,7 +1048,10 @@ public sealed class TimedCoverCoordinatorTests
                 ["OpenDurationSeconds"] = openSeconds,
                 ["CloseDurationSeconds"] = closeSeconds,
                 ["EndstopMarginSeconds"] = endstopMarginSeconds,
-                ["UpdateIntervalMilliseconds"] = 500
+                ["UpdateIntervalMilliseconds"] = 500,
+                ["OpenStartDelayMilliseconds"] = openStartDelayMilliseconds,
+                ["CloseStartDelayMilliseconds"] = closeStartDelayMilliseconds,
+                ["StopDelayMilliseconds"] = stopDelayMilliseconds
             }
         }));
         if (endpointStrategy != null)
@@ -874,6 +1068,16 @@ public sealed class TimedCoverCoordinatorTests
         while (!condition())
         {
             if (DateTime.UtcNow >= timeout) throw new TimeoutException("The expected timed-cover transition did not occur.");
+            await Task.Delay(5, TestContext.Current.CancellationToken);
+        }
+    }
+
+    private static async Task WaitUntilAsync(Func<Task<bool>> condition)
+    {
+        var timeout = DateTime.UtcNow + TimeSpan.FromSeconds(3);
+        while (!await condition())
+        {
+            if (DateTime.UtcNow >= timeout) throw new TimeoutException("The expected asynchronous state transition did not occur.");
             await Task.Delay(5, TestContext.Current.CancellationToken);
         }
     }

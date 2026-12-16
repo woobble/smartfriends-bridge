@@ -17,4 +17,5 @@ public class Configuration
     public int RefreshIntervalSeconds { get; set; } = 5;
     public int ReconnectMinimumSeconds { get; set; } = 1;
     public int ReconnectMaximumSeconds { get; set; } = 60;
+    public int MinimumCommandIntervalMilliseconds { get; set; }
 }

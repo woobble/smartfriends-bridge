@@ -28,6 +28,11 @@ public sealed class SessionCoverAdapter(Session session) : ISmartFriendsCoverSes
         remove => session.StateChanged -= value;
     }
 
-    public Task<bool> SendMovementCommandAsync(int deviceId, string kind, string command, CancellationToken cancellationToken) =>
-        session.SetDeviceValue(deviceId, kind, command, cancellationToken);
+    public Task<ActuatorCommandTransmissionResult> SendMovementCommandAsync(
+        int deviceId,
+        string kind,
+        string command,
+        ActuatorCommandOptions options,
+        CancellationToken cancellationToken) =>
+        session.QueueMovementCommand(deviceId, kind, command, options, cancellationToken);
 }

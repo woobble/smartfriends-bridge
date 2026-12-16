@@ -1,4 +1,5 @@
 using SmartFriends.Api.Models;
+using SmartFriends.Api;
 using SmartFriends.Covers.Contracts;
 
 namespace SmartFriends.Covers.Tests.TestDoubles;
@@ -7,6 +8,7 @@ internal sealed class FakeCoverSession : ISmartFriendsCoverSession
 {
     private readonly object _gate = new();
     private IReadOnlyList<DeviceMaster> _masters;
+    public TimeProvider? TimeProvider { get; set; }
 
     public FakeCoverSession(IEnumerable<int> masterIds, bool supportsRequiredCommands = true)
     {
@@ -25,11 +27,29 @@ internal sealed class FakeCoverSession : ISmartFriendsCoverSession
         lock (_gate) return _masters.Select(x => x.Snapshot()).ToArray();
     }
 
-    public async Task<bool> SendMovementCommandAsync(int deviceId, string kind, string command, CancellationToken cancellationToken)
+    public async Task<ActuatorCommandTransmissionResult> SendMovementCommandAsync(
+        int deviceId,
+        string kind,
+        string command,
+        ActuatorCommandOptions options,
+        CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        var writeStart = TimeProvider?.GetTimestamp();
         lock (_gate) Commands.Add((deviceId, kind, command));
-        return SendHandler == null ? true : await SendHandler(deviceId, kind, command, cancellationToken);
+        var sent = SendHandler == null || await SendHandler(deviceId, kind, command, cancellationToken);
+        var writeCompletion = TimeProvider?.GetTimestamp();
+        var now = writeStart ?? 0L;
+        var lateness = options.RequestedDispatchDeadlineTimestamp is { } deadline
+            && writeStart is { } dispatched && dispatched > deadline
+                ? TimeProvider?.GetElapsedTime(deadline, dispatched)
+                : TimeSpan.Zero;
+        var transmission = new ClientCommandTransmission(sent, sent, writeStart, writeCompletion,
+            !sent, sent ? null : "Fake transmission failed.");
+        return new ActuatorCommandTransmissionResult(Guid.NewGuid(), deviceId, options.CommandType,
+            options.MovementGeneration, options.Priority, now, now, transmission, TimeSpan.Zero,
+            TimeSpan.Zero, lateness, sent ? ActuatorCommandOutcome.Transmitted : ActuatorCommandOutcome.Ambiguous,
+            0, transmission.Error);
     }
 
     public void SetReady(bool ready)

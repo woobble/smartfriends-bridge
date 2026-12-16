@@ -48,6 +48,8 @@ builder.Services.AddOptions<Configuration>()
     .Validate(configuration => !string.IsNullOrEmpty(configuration.Password), "SmartFriends:Password is required.")
     .Validate(configuration => !string.IsNullOrWhiteSpace(configuration.Host), "SmartFriends:Host is required.")
     .Validate(configuration => configuration.Port is > 0 and <= 65535, "SmartFriends:Port must be between 1 and 65535.")
+    .Validate(configuration => configuration.MinimumCommandIntervalMilliseconds is >= 0 and <= 60_000,
+        "SmartFriends:MinimumCommandIntervalMilliseconds must be between 0 and 60000 milliseconds.")
     .ValidateOnStart();
 builder.Services.AddOptions<MqttConfiguration>()
     .Bind(builder.Configuration.GetSection("Mqtt"))

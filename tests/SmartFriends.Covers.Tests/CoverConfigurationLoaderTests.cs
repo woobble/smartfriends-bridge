@@ -40,7 +40,31 @@ public sealed class CoverConfigurationLoaderTests
         Assert.Equal(1, cover.TimedSettings.EndstopMarginSeconds);
         Assert.Equal(500, cover.TimedSettings.UpdateIntervalMilliseconds);
         Assert.Equal(CoverEndpointStrategy.TimedStop, cover.TimedSettings.EndpointStrategy);
+        Assert.Equal(0, cover.TimedSettings.OpenStartDelayMilliseconds);
+        Assert.Equal(0, cover.TimedSettings.CloseStartDelayMilliseconds);
+        Assert.Equal(0, cover.TimedSettings.StopDelayMilliseconds);
         Assert.Equal("Timed|24.5|22.8|1", cover.ConfigurationFingerprint);
+    }
+
+    [Fact]
+    public void LatencySettingsAreOptionalAndChangeTheFingerprintOnlyWhenEffective()
+    {
+        using var directory = new TemporaryDirectory();
+        var path = Path.Combine(directory.Path, CoverConfigurationLoader.DeviceMapFile);
+        File.WriteAllText(path, """
+            [{"Id":100,"Type":"cover","PositionTracking":{"Mode":"Timed","OpenDurationSeconds":10,"CloseDurationSeconds":12,"OpenStartDelayMilliseconds":0,"CloseStartDelayMilliseconds":0,"StopDelayMilliseconds":0}}]
+            """);
+        var zeroLatency = Assert.Single(new CoverConfigurationLoader(NullLogger.Instance).Load(directory.Path).Values);
+        File.WriteAllText(path, """
+            [{"Id":100,"Type":"cover","PositionTracking":{"Mode":"Timed","OpenDurationSeconds":10,"CloseDurationSeconds":12,"OpenStartDelayMilliseconds":250,"CloseStartDelayMilliseconds":400,"StopDelayMilliseconds":150}}]
+            """);
+        var configuredLatency = Assert.Single(new CoverConfigurationLoader(NullLogger.Instance).Load(directory.Path).Values);
+
+        Assert.Equal("Timed|10|12|1", zeroLatency.ConfigurationFingerprint);
+        Assert.NotEqual(zeroLatency.ConfigurationFingerprint, configuredLatency.ConfigurationFingerprint);
+        Assert.Equal(250, configuredLatency.TimedSettings!.OpenStartDelayMilliseconds);
+        Assert.Equal(400, configuredLatency.TimedSettings.CloseStartDelayMilliseconds);
+        Assert.Equal(150, configuredLatency.TimedSettings.StopDelayMilliseconds);
     }
 
     [Fact]
@@ -72,6 +96,9 @@ public sealed class CoverConfigurationLoaderTests
     [InlineData("{\"OpenDurationSeconds\":1,\"CloseDurationSeconds\":2,\"UpdateIntervalMilliseconds\":99}", "UpdateIntervalMilliseconds")]
     [InlineData("{\"OpenDurationSeconds\":3601,\"CloseDurationSeconds\":2}", "OpenDurationSeconds")]
     [InlineData("{\"OpenDurationSeconds\":1,\"CloseDurationSeconds\":2,\"UpdateIntervalMilliseconds\":100.5}", "UpdateIntervalMilliseconds")]
+    [InlineData("{\"OpenDurationSeconds\":1,\"CloseDurationSeconds\":2,\"OpenStartDelayMilliseconds\":-1}", "OpenStartDelayMilliseconds")]
+    [InlineData("{\"OpenDurationSeconds\":1,\"CloseDurationSeconds\":2,\"CloseStartDelayMilliseconds\":60001}", "CloseStartDelayMilliseconds")]
+    [InlineData("{\"OpenDurationSeconds\":1,\"CloseDurationSeconds\":2,\"StopDelayMilliseconds\":1.5}", "StopDelayMilliseconds")]
     public void InvalidTimedConfigurationProducesDeviceSpecificDiagnostic(string settings, string messagePart)
     {
         using var directory = new TemporaryDirectory();
@@ -121,6 +148,20 @@ public sealed class CoverConfigurationLoaderTests
 
         Assert.Contains("requires PositionTracking.Mode='Timed'", cover.Error);
         Assert.True(cover.IsManaged);
+    }
+
+    [Fact]
+    public void LatencySettingsAreRejectedForNativeCovers()
+    {
+        using var directory = new TemporaryDirectory();
+        File.WriteAllText(Path.Combine(directory.Path, CoverConfigurationLoader.DeviceMapFile), """
+            [{"Id":100,"Type":"cover","PositionTracking":{"Mode":"Native","OpenStartDelayMilliseconds":0}}]
+            """);
+
+        var cover = Assert.Single(new CoverConfigurationLoader(NullLogger.Instance).Load(directory.Path).Values);
+
+        Assert.False(cover.IsValidTimed);
+        Assert.Contains("supported only when PositionTracking.Mode='Timed'", cover.Error);
     }
 
     [Fact]

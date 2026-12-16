@@ -13,6 +13,7 @@ public sealed class CoverConfigurationLoader
     private const double MaximumEndstopMarginSeconds = 60;
     private const int MinimumUpdateIntervalMilliseconds = 100;
     private const int MaximumUpdateIntervalMilliseconds = 60_000;
+    private const int MaximumLatencyMilliseconds = 60_000;
 
     private readonly ILogger _logger;
 
@@ -110,6 +111,12 @@ public sealed class CoverConfigurationLoader
         if (endpointStrategy.Error != null) return Invalid(deviceId, endpointStrategy.Error);
         if (mode == CoverTrackingMode.Native)
         {
+            if (settings.Property("OpenStartDelayMilliseconds", StringComparison.OrdinalIgnoreCase) != null
+                || settings.Property("CloseStartDelayMilliseconds", StringComparison.OrdinalIgnoreCase) != null
+                || settings.Property("StopDelayMilliseconds", StringComparison.OrdinalIgnoreCase) != null)
+            {
+                return Invalid(deviceId, $"Device {deviceId}: start and Stop latency settings are supported only when PositionTracking.Mode='Timed'.");
+            }
             return endpointStrategy.Value == CoverEndpointStrategy.HardwareEndstop
                 ? Invalid(deviceId, $"Device {deviceId}: PositionTracking.EndpointStrategy='HardwareEndstop' requires PositionTracking.Mode='Timed'.")
                 : Native(deviceId);
@@ -119,11 +126,18 @@ public sealed class CoverConfigurationLoader
         var close = ReadRequiredNumber(settings, "CloseDurationSeconds", deviceId);
         var margin = ReadOptionalNumber(settings, "EndstopMarginSeconds", 1, deviceId);
         var interval = ReadOptionalInteger(settings, "UpdateIntervalMilliseconds", 500, deviceId);
+        var openStartDelay = ReadOptionalInteger(settings, "OpenStartDelayMilliseconds", 0, deviceId);
+        var closeStartDelay = ReadOptionalInteger(settings, "CloseStartDelayMilliseconds", 0, deviceId);
+        var stopDelay = ReadOptionalInteger(settings, "StopDelayMilliseconds", 0, deviceId);
         var error = open.Error ?? close.Error ?? margin.Error ?? interval.Error
+            ?? openStartDelay.Error ?? closeStartDelay.Error ?? stopDelay.Error
             ?? ValidateRange(open.Value, "OpenDurationSeconds", 0, MaximumTravelDurationSeconds, deviceId)
             ?? ValidateRange(close.Value, "CloseDurationSeconds", 0, MaximumTravelDurationSeconds, deviceId)
             ?? ValidateNonNegativeRange(margin.Value, "EndstopMarginSeconds", MaximumEndstopMarginSeconds, deviceId)
-            ?? ValidateInterval(interval.Value, deviceId);
+            ?? ValidateInterval(interval.Value, deviceId)
+            ?? ValidateLatency(openStartDelay.Value, "OpenStartDelayMilliseconds", deviceId)
+            ?? ValidateLatency(closeStartDelay.Value, "CloseStartDelayMilliseconds", deviceId)
+            ?? ValidateLatency(stopDelay.Value, "StopDelayMilliseconds", deviceId);
 
         if (error != null) return Invalid(deviceId, error);
 
@@ -141,6 +155,13 @@ public sealed class CoverConfigurationLoader
                 open.Value!.Value.ToString("R", CultureInfo.InvariantCulture),
                 close.Value!.Value.ToString("R", CultureInfo.InvariantCulture),
                 margin.Value!.Value.ToString("R", CultureInfo.InvariantCulture));
+        if (openStartDelay.Value != 0 || closeStartDelay.Value != 0 || stopDelay.Value != 0)
+        {
+            fingerprint = string.Join('|', fingerprint,
+                openStartDelay.Value!.Value.ToString(CultureInfo.InvariantCulture),
+                closeStartDelay.Value!.Value.ToString(CultureInfo.InvariantCulture),
+                stopDelay.Value!.Value.ToString(CultureInfo.InvariantCulture));
+        }
         var timedSettings = new TimedCoverSettings(
             deviceId,
             open.Value.Value,
@@ -148,6 +169,9 @@ public sealed class CoverConfigurationLoader
             margin.Value.Value,
             interval.Value!.Value,
             endpointStrategy.Value,
+            openStartDelay.Value!.Value,
+            closeStartDelay.Value!.Value,
+            stopDelay.Value!.Value,
             fingerprint);
         return new CoverDeviceConfiguration(deviceId, mode, timedSettings, fingerprint, null);
     }
@@ -236,5 +260,10 @@ public sealed class CoverConfigurationLoader
     private static string? ValidateInterval(int? value, int deviceId) =>
         value is < MinimumUpdateIntervalMilliseconds or > MaximumUpdateIntervalMilliseconds
             ? $"Device {deviceId}: PositionTracking.UpdateIntervalMilliseconds must be between {MinimumUpdateIntervalMilliseconds} and {MaximumUpdateIntervalMilliseconds}."
+            : null;
+
+    private static string? ValidateLatency(int? value, string key, int deviceId) =>
+        value is < 0 or > MaximumLatencyMilliseconds
+            ? $"Device {deviceId}: PositionTracking.{key} must be between 0 and {MaximumLatencyMilliseconds} milliseconds."
             : null;
 }
