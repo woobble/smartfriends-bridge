@@ -25,6 +25,7 @@ public class Client : IClient, IAsyncDisposable
     private readonly Configuration _configuration;
     private readonly ILogger _logger;
     private readonly Func<SslClientAuthenticationOptions>? _tlsOptionsFactory;
+    private readonly ProtocolDiagnosticRecorder? _protocolDiagnostics;
 
     private TcpClient? _client;
     private SslStream? _stream;
@@ -48,19 +49,21 @@ public class Client : IClient, IAsyncDisposable
     public event EventHandler<Message>? MessageReceived;
     public event EventHandler<bool>? ConnectionStateChanged;
 
-    public Client(Configuration configuration, ILogger logger)
-        : this(configuration, logger, tlsOptionsFactory: null)
+    public Client(Configuration configuration, ILogger logger, ProtocolDiagnosticRecorder? protocolDiagnostics = null)
+        : this(configuration, logger, tlsOptionsFactory: null, protocolDiagnostics)
     {
     }
 
     internal Client(
         Configuration configuration,
         ILogger logger,
-        Func<SslClientAuthenticationOptions>? tlsOptionsFactory)
+        Func<SslClientAuthenticationOptions>? tlsOptionsFactory,
+        ProtocolDiagnosticRecorder? protocolDiagnostics = null)
     {
         _configuration = configuration;
         _logger = logger;
         _tlsOptionsFactory = tlsOptionsFactory;
+        _protocolDiagnostics = protocolDiagnostics;
     }
 
     public async Task<bool> Open(CancellationToken cancellationToken = default)
@@ -494,6 +497,8 @@ public class Client : IClient, IAsyncDisposable
 
     private void HandleMessage(Message message)
     {
+        _protocolDiagnostics?.Record(message);
+
         if (message.ResponseCode == 5) return;
 
         if (message.ResponseCode == -1)

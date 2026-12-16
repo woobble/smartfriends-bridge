@@ -19,12 +19,18 @@ public class SmartFriendsController : ControllerBase
     private readonly ILogger<SmartFriendsController> _logger;
     private readonly Session _session;
     private readonly ITimedCoverService _covers;
+    private readonly ProtocolDiagnosticRecorder? _protocolDiagnostics;
 
-    public SmartFriendsController(ILogger<SmartFriendsController> logger, Session session, ITimedCoverService covers)
+    public SmartFriendsController(
+        ILogger<SmartFriendsController> logger,
+        Session session,
+        ITimedCoverService covers,
+        ProtocolDiagnosticRecorder? protocolDiagnostics = null)
     {
         _logger = logger;
         _session = session;
         _covers = covers;
+        _protocolDiagnostics = protocolDiagnostics;
     }
 
     [HttpGet]
@@ -37,6 +43,14 @@ public class SmartFriendsController : ControllerBase
     public object? Raw(string root)
     {
         return string.IsNullOrWhiteSpace(root) ? _session.Raw : _session.Raw?[root];
+    }
+
+    [HttpGet("~/diagnostics/protocol")]
+    public ProtocolDiagnosticSnapshot ProtocolDiagnostics()
+    {
+        Response.Headers.CacheControl = "no-store";
+        return _protocolDiagnostics?.GetSnapshot()
+            ?? new ProtocolDiagnosticSnapshot(false, ProtocolDiagnosticRecorder.MaximumCapacity, 0, []);
     }
 
     [HttpGet("{id}")]

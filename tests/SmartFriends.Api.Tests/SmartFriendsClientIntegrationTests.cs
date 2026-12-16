@@ -94,7 +94,8 @@ public sealed class SmartFriendsClientIntegrationTests
             await releaseServer.Task.WaitAsync(token);
         });
 
-        await using var client = CreateClient(server.Port);
+        var diagnostics = new ProtocolDiagnosticRecorder(enabled: true);
+        await using var client = CreateClient(server.Port, diagnostics);
         var pushReceived = new TaskCompletionSource<DeviceValue>(TaskCreationOptions.RunContinuationsAsynchronously);
         var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         client.DeviceUpdated += (_, value) => pushReceived.TrySetResult(value);
@@ -119,6 +120,7 @@ public sealed class SmartFriendsClientIntegrationTests
         var update = await pushReceived.Task.WaitAsync(TimeSpan.FromSeconds(2), cancellationToken);
         Assert.Equal(100, update.DeviceId);
         Assert.Equal(1L, update.Value.Value);
+        Assert.Contains(diagnostics.GetSnapshot().Events, item => item.MessageType == "newDeviceValue" && item.DeviceAlias != "100");
 
         releaseServer.TrySetResult();
         await disconnected.Task.WaitAsync(TimeSpan.FromSeconds(2), cancellationToken);
@@ -197,7 +199,7 @@ public sealed class SmartFriendsClientIntegrationTests
         await serverTask;
     }
 
-    private static Client CreateClient(int port) => new(
+    private static Client CreateClient(int port, ProtocolDiagnosticRecorder? diagnostics = null) => new(
         new Configuration
         {
             Host = "localhost",
@@ -213,7 +215,8 @@ public sealed class SmartFriendsClientIntegrationTests
             TargetHost = "localhost",
             EnabledSslProtocols = SslProtocols.Tls12,
             RemoteCertificateValidationCallback = (_, _, _, _) => true
-        });
+        },
+        diagnostics);
 
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 

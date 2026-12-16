@@ -22,6 +22,7 @@ services:
       Rest__ApiKey: ${REST_API_KEY:?Set REST_API_KEY to a random value of at least 32 bytes}
       Rest__ReadOnly: ${REST_READ_ONLY:-false}
       Rest__AllowLegacyGetCommands: "false"
+      Diagnostics__ProtocolEnabled: ${PROTOCOL_DIAGNOSTICS_ENABLED:-false}
       SmartFriends__Host: ${SMARTFRIENDS_HOST:?Set SMARTFRIENDS_HOST}
       SmartFriends__Port: ${SMARTFRIENDS_PORT:-4300}
       SmartFriends__MinimumCommandIntervalMilliseconds: ${SMARTFRIENDS_MINIMUM_COMMAND_INTERVAL_MILLISECONDS:-0}

@@ -47,6 +47,7 @@ SmartFriends__Password=<SmartFriends password>
 Rest__Enabled=true
 Rest__ApiKey=<random secret with at least 32 bytes>
 Rest__ReadOnly=false
+Diagnostics__ProtocolEnabled=false
 Mqtt__Enabled=false
 Mqtt__ConfigurationPath=/etc/smartfriends-bridge
 Mqtt__DataPath=/var/lib/smartfriends-bridge
@@ -112,6 +113,8 @@ The global spacing is deliberately `0` by default. An initial production experim
 SmartFriends TLS validates the configured trust chain, certificate validity and `SmartFriends:Host` name against the bundled CA unless another CA file is configured. MQTT TLS uses standard chain, expiration and hostname validation; an explicitly configured private CA or certificate pin supplements validation. There is no insecure TLS bypass. Plain MQTT remains available when `Mqtt:UseSsl=false` is deliberately selected for a trusted network.
 
 For the full security model, REST migration policy, MQTT ACL example and certificate rotation guidance, see [docs/SECURITY.md](docs/SECURITY.md).
+
+Protocol behavior and the optional authenticated, read-only protocol observation endpoint are described in [docs/SMARTFRIENDS_PROTOCOL.md](docs/SMARTFRIENDS_PROTOCOL.md). Diagnostics are disabled by default and do not return raw messages, values, names, credentials or device identifiers.
 
 ### Native and timed cover tracking
 

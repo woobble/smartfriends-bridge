@@ -50,14 +50,19 @@ public sealed class Session : BackgroundService
     public event EventHandler<bool>? ReadinessChanged;
     public event EventHandler<SessionStateChangedEventArgs>? StateChanged;
 
-    public Session(IOptions<Configuration> configuration, ILogger<Session> logger, IClient? client = null, TimeProvider? timeProvider = null)
+    public Session(
+        IOptions<Configuration> configuration,
+        ILogger<Session> logger,
+        IClient? client = null,
+        TimeProvider? timeProvider = null,
+        ProtocolDiagnosticRecorder? protocolDiagnostics = null)
     {
         _configuration = configuration.Value;
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _actuatorScheduler = new ActuatorCommandScheduler(
             _configuration.MinimumCommandIntervalMilliseconds, _timeProvider, logger);
-        _client = client ?? new Client(_configuration, logger);
+        _client = client ?? new Client(_configuration, logger, protocolDiagnostics);
         _client.DeviceUpdated += ClientDeviceUpdated;
         _client.ConnectionStateChanged += ClientConnectionStateChanged;
     }

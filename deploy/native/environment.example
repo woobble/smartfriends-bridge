@@ -4,6 +4,7 @@ Rest__Enabled=true
 Rest__ApiKey=
 Rest__ReadOnly=false
 Rest__AllowLegacyGetCommands=false
+Diagnostics__ProtocolEnabled=false
 SmartFriends__Host=
 SmartFriends__Port=4300
 SmartFriends__MinimumCommandIntervalMilliseconds=0

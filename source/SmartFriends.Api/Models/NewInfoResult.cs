@@ -10,7 +10,7 @@ public class NewInfoResult
     [JsonProperty("newDeviceInfos")]
     public DeviceInfo[]? DeviceInfo { get; set; }
 
-    [JsonProperty("newDeviceInfos")]
+    [JsonProperty("newDeviceValues")]
     public DeviceValue[]? DeviceValue { get; set; }
 
     [JsonProperty("newRoomInfos")]

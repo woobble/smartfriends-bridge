@@ -69,6 +69,20 @@ public sealed class RestSecurityMiddlewareTests
         Assert.True(health.ReachedNext);
     }
 
+    [Fact]
+    public async Task ProtocolDiagnosticsRequiresBearerAndRemainsAvailableInReadOnlyMode()
+    {
+        var anonymous = await SendAsync(new RestConfiguration { ApiKey = ApiKey }, HttpMethods.Get,
+            "/diagnostics/protocol", authorized: false);
+        var readOnly = await SendAsync(new RestConfiguration { ApiKey = ApiKey, ReadOnly = true }, HttpMethods.Get,
+            "/diagnostics/protocol", authorized: true);
+
+        Assert.Equal(StatusCodes.Status401Unauthorized, anonymous.StatusCode);
+        Assert.False(anonymous.ReachedNext);
+        Assert.Equal(StatusCodes.Status200OK, readOnly.StatusCode);
+        Assert.True(readOnly.ReachedNext);
+    }
+
     private static RestSecurityMiddleware CreateMiddleware(RestConfiguration configuration, Action reachedNext) =>
         new(_ =>
         {

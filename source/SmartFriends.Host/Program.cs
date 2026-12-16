@@ -68,6 +68,10 @@ builder.Services.AddOptions<RestConfiguration>()
         || (configuration.ApiKey != null && Encoding.UTF8.GetByteCount(configuration.ApiKey) >= 32),
         "Rest:ApiKey must contain at least 32 UTF-8 bytes when REST is enabled.")
     .ValidateOnStart();
+builder.Services.AddOptions<DiagnosticsConfiguration>()
+    .Bind(builder.Configuration.GetSection("Diagnostics"));
+builder.Services.AddSingleton<ProtocolDiagnosticRecorder>(services =>
+    new ProtocolDiagnosticRecorder(services.GetRequiredService<IOptions<DiagnosticsConfiguration>>().Value.ProtocolEnabled));
 builder.Services.AddSingleton<Session>();
 builder.Services.AddSingleton<ISmartFriendsCoverSession, SessionCoverAdapter>();
 builder.Services.AddSingleton<TimedCoverCoordinator>(services =>

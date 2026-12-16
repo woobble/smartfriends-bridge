@@ -6,6 +6,8 @@ SmartFriends Bridge runs on a trusted home or building network. It controls actu
 
 All REST routes except `/health/live` and `/health/ready` require an `Authorization: Bearer <key>` header. The key must contain at least 32 UTF-8 bytes and must be configured as `Rest:ApiKey` or `Rest__ApiKey`. Keys in query strings are not accepted. The key is compared without an early-exit string comparison and is never logged. `/raw` is protected by the same middleware as device state and control routes.
 
+`GET /diagnostics/protocol` uses the same bearer authentication and remains available in `Rest:ReadOnly=true` mode. Its in-memory history is disabled by default; when enabled, it contains only bounded message metadata, filtered response field names, short-lived pseudonymous device aliases, and a small allowlist of movement words. It never includes raw payloads, device names, session identifiers, or arbitrary values. Responses disable caching. See [SMARTFRIENDS_PROTOCOL.md](SMARTFRIENDS_PROTOCOL.md).
+
 New installations should set a generated key, keep `Rest:AllowLegacyGetCommands=false`, and use POST for controls:
 
 ```http
