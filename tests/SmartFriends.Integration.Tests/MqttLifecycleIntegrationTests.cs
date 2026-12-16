@@ -241,7 +241,7 @@ public sealed class MqttLifecycleIntegrationTests
         var dataPath = Path.Combine(Path.GetTempPath(), $"smartfriends-timed-lifecycle-{Guid.NewGuid():N}");
         Directory.CreateDirectory(dataPath);
         File.WriteAllText(Path.Combine(dataPath, BridgeMqttClient.DeviceMapFile), """
-            [{"Id":100,"Type":"cover","Class":"shutter","PositionTracking":{"Mode":"Timed","OpenDurationSeconds":10,"CloseDurationSeconds":12,"EndstopMarginSeconds":0}}]
+            [{"Id":100,"Type":"cover","Class":"shutter","PositionTracking":{"Mode":"Timed","OpenDurationSeconds":10,"CloseDurationSeconds":12,"EndstopMarginSeconds":0,"EndpointStrategy":"HardwareEndstop"}}]
             """);
 
         using var sessionClient = new FakeSessionClient(useRollingShutter: true);
@@ -328,6 +328,20 @@ public sealed class MqttLifecycleIntegrationTests
                     payloadPredicate: payload => double.TryParse(payload, out var value) && value >= 25)).Payload,
                 System.Globalization.CultureInfo.InvariantCulture);
             Assert.InRange(publishedPosition, 25, 50);
+
+            var beforeEndpointCommand = sessionClient.SentCommands.Count;
+            await publisher.PublishAsync(new MqttApplicationMessageBuilder()
+                .WithTopic("bridge/sf_100/rollingShutter/set")
+                .WithPayload("Up")
+                .Build(), cancellationToken);
+            await WaitUntilAsync(() => coordinator.GetState(100) is
+            { Motion: SmartFriends.Covers.Models.CoverMotionState.Opening, TargetPosition: 100 }
+                && sessionClient.SentCommands.Count == beforeEndpointCommand + 1);
+            var endpointAttributes = Newtonsoft.Json.Linq.JObject.Parse(
+                (await collector.ReadAsync("bridge/sf_100/timed/attributes", cancellationToken,
+                    payloadPredicate: payload => Newtonsoft.Json.Linq.JObject.Parse(payload).Value<double?>("target_position") == 100)).Payload);
+            Assert.Equal(100, endpointAttributes.Value<double?>("target_position"));
+            Assert.DoesNotContain(sessionClient.SentCommands.OfType<SetDeviceValue>(), command => command.Value == 3);
 
             await publisher.DisconnectAsync(new MqttClientDisconnectOptions(), cancellationToken);
             await observer.DisconnectAsync(new MqttClientDisconnectOptions(), cancellationToken);
@@ -422,14 +436,14 @@ public sealed class MqttLifecycleIntegrationTests
     }
 
     [Fact]
-    public async Task TimedCoverStopSchedulingSurvivesMqttOutageAndReconnectRestoresActiveAndCompletedState()
+    public async Task HardwareEndstopObservationSurvivesMqttOutageAndReconnectRestoresActiveAndCompletedState()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         await using var broker = await IsolatedBroker.StartAsync();
         var dataPath = Path.Combine(Path.GetTempPath(), $"smartfriends-timed-reconnect-{Guid.NewGuid():N}");
         Directory.CreateDirectory(dataPath);
         File.WriteAllText(Path.Combine(dataPath, BridgeMqttClient.DeviceMapFile), """
-            [{"Id":100,"Type":"cover","Class":"shutter","PositionTracking":{"Mode":"Timed","OpenDurationSeconds":8,"CloseDurationSeconds":1,"EndstopMarginSeconds":0,"UpdateIntervalMilliseconds":100}}]
+            [{"Id":100,"Type":"cover","Class":"shutter","PositionTracking":{"Mode":"Timed","OpenDurationSeconds":8,"CloseDurationSeconds":1,"EndstopMarginSeconds":0,"UpdateIntervalMilliseconds":100,"EndpointStrategy":"HardwareEndstop"}}]
             """);
 
         using var sessionClient = new FakeSessionClient(useRollingShutter: true);
@@ -523,7 +537,7 @@ public sealed class MqttLifecycleIntegrationTests
             Assert.DoesNotContain(sessionClient.SentCommands.OfType<SetDeviceValue>(), command => command.Value == 3);
 
             await WaitUntilAsync(() => coordinator.GetState(100) is { Motion: SmartFriends.Covers.Models.CoverMotionState.Open }
-                && sessionClient.SentCommands.OfType<SetDeviceValue>().Count(command => command.Value == 3) == 1,
+                && sessionClient.SentCommands.OfType<SetDeviceValue>().Count(command => command.Value == 3) == 0,
                 TimeSpan.FromSeconds(10));
             Assert.Equal("open", (await activeCollector.ReadAsync("bridge/sf_100/timed/state", cancellationToken, "open")).Payload);
             Assert.Equal("100.0", (await activeCollector.ReadAsync("bridge/sf_100/timed/position", cancellationToken, "100.0")).Payload);
@@ -539,14 +553,14 @@ public sealed class MqttLifecycleIntegrationTests
                 .WithPayload("Down")
                 .Build(), cancellationToken);
             await WaitUntilAsync(() => coordinator.GetState(100) is { Motion: SmartFriends.Covers.Models.CoverMotionState.Closing }
-                && sessionClient.SentCommands.OfType<SetDeviceValue>().Count() == 3);
+                && sessionClient.SentCommands.OfType<SetDeviceValue>().Count() == 2);
 
             await activeObserver.DisconnectAsync(new MqttClientDisconnectOptions(), cancellationToken);
             await secondPublisher.DisconnectAsync(new MqttClientDisconnectOptions(), cancellationToken);
             await broker.StopAsync();
             await ReadConnectionStateAsync(connectionChanges.Reader, expected: false, cancellationToken);
             await WaitUntilAsync(() => coordinator.GetState(100) is { Motion: SmartFriends.Covers.Models.CoverMotionState.Closed }
-                && sessionClient.SentCommands.OfType<SetDeviceValue>().Count(command => command.Value == 3) == 2);
+                && sessionClient.SentCommands.OfType<SetDeviceValue>().Count(command => command.Value == 3) == 0);
             var commandCountAfterMove = sessionClient.SentCommands.OfType<SetDeviceValue>().Count();
 
             await broker.RestartAsync();

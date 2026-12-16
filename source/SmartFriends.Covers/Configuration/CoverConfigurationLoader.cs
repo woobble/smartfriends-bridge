@@ -106,7 +106,14 @@ public sealed class CoverConfigurationLoader
             return Invalid(deviceId, $"Device {deviceId}: PositionTracking.Mode must be 'Native' or 'Timed'.");
         }
 
-        if (mode == CoverTrackingMode.Native) return Native(deviceId);
+        var endpointStrategy = ReadEndpointStrategy(settings, deviceId);
+        if (endpointStrategy.Error != null) return Invalid(deviceId, endpointStrategy.Error);
+        if (mode == CoverTrackingMode.Native)
+        {
+            return endpointStrategy.Value == CoverEndpointStrategy.HardwareEndstop
+                ? Invalid(deviceId, $"Device {deviceId}: PositionTracking.EndpointStrategy='HardwareEndstop' requires PositionTracking.Mode='Timed'.")
+                : Native(deviceId);
+        }
 
         var open = ReadRequiredNumber(settings, "OpenDurationSeconds", deviceId);
         var close = ReadRequiredNumber(settings, "CloseDurationSeconds", deviceId);
@@ -120,17 +127,27 @@ public sealed class CoverConfigurationLoader
 
         if (error != null) return Invalid(deviceId, error);
 
-        var fingerprint = string.Join('|',
-            "Timed",
-            open.Value!.Value.ToString("R", CultureInfo.InvariantCulture),
-            close.Value!.Value.ToString("R", CultureInfo.InvariantCulture),
-            margin.Value!.Value.ToString("R", CultureInfo.InvariantCulture));
+        // Keep the original fingerprint for TimedStop so existing installations
+        // retain their estimates when the new optional property is omitted.
+        var fingerprint = endpointStrategy.Value == CoverEndpointStrategy.TimedStop
+            ? string.Join('|',
+                "Timed",
+                open.Value!.Value.ToString("R", CultureInfo.InvariantCulture),
+                close.Value!.Value.ToString("R", CultureInfo.InvariantCulture),
+                margin.Value!.Value.ToString("R", CultureInfo.InvariantCulture))
+            : string.Join('|',
+                "Timed",
+                endpointStrategy.Value.ToString(),
+                open.Value!.Value.ToString("R", CultureInfo.InvariantCulture),
+                close.Value!.Value.ToString("R", CultureInfo.InvariantCulture),
+                margin.Value!.Value.ToString("R", CultureInfo.InvariantCulture));
         var timedSettings = new TimedCoverSettings(
             deviceId,
             open.Value.Value,
             close.Value.Value,
             margin.Value.Value,
             interval.Value!.Value,
+            endpointStrategy.Value,
             fingerprint);
         return new CoverDeviceConfiguration(deviceId, mode, timedSettings, fingerprint, null);
     }
@@ -184,6 +201,22 @@ public sealed class CoverConfigurationLoader
             || value is < int.MinValue or > int.MaxValue)
             return (null, $"Device {deviceId}: PositionTracking.{key} must be an integer.");
         return ((int)value, null);
+    }
+
+    private static (CoverEndpointStrategy Value, string? Error) ReadEndpointStrategy(JObject settings, int deviceId)
+    {
+        const CoverEndpointStrategy defaultStrategy = CoverEndpointStrategy.TimedStop;
+        var token = settings["EndpointStrategy"];
+        if (token == null) return (defaultStrategy, null);
+        if (token.Type != JTokenType.String
+            || !Enum.TryParse<CoverEndpointStrategy>(token.Value<string>(), ignoreCase: true, out var strategy)
+            || !Enum.IsDefined(strategy))
+        {
+            return (defaultStrategy,
+                $"Device {deviceId}: PositionTracking.EndpointStrategy must be 'TimedStop' or 'HardwareEndstop'.");
+        }
+
+        return (strategy, null);
     }
 
     private static string? ValidateRange(double? value, string key, double exclusiveMinimum, double maximum, int deviceId)

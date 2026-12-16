@@ -107,22 +107,49 @@ Add a `PositionTracking` object to each timed cover mapping. The durations below
       "OpenDurationSeconds": 24.5,
       "CloseDurationSeconds": 22.8,
       "EndstopMarginSeconds": 1.0,
-      "UpdateIntervalMilliseconds": 500
+      "UpdateIntervalMilliseconds": 500,
+      "EndpointStrategy": "TimedStop"
     }
   }
 ]
 ```
 
-`OpenDurationSeconds` and `CloseDurationSeconds` are required, finite values greater than zero and at most one hour. `EndstopMarginSeconds` defaults to 1 second and is limited to 0 through 60 seconds. It is added only to full endpoint runs so the motor can reach its hardware endstop before the bridge sends Stop. `UpdateIntervalMilliseconds` defaults to 500 and is limited to 100 through 60,000 milliseconds. The bridge validates the required `Up`, `Down`, and `Stop` commands from the SmartFriends device definition. A missing command or invalid configuration is reported as a diagnostic; the bridge does not infer timed mode from missing position feedback.
+`OpenDurationSeconds` and `CloseDurationSeconds` are required, finite values greater than zero and at most one hour. `EndstopMarginSeconds` defaults to 1 second and is limited to 0 through 60 seconds. `UpdateIntervalMilliseconds` defaults to 500 and is limited to 100 through 60,000 milliseconds. `EndpointStrategy` accepts `TimedStop` or `HardwareEndstop`; it defaults to `TimedStop` for existing configurations. The bridge validates the required `Up`, `Down`, and `Stop` commands from the SmartFriends device definition. A missing command or invalid configuration is reported as a diagnostic; the bridge does not infer timed mode from missing position feedback.
+
+`TimedStop` preserves the earlier behavior: the bridge calculates endpoint travel from the current estimate, adds the margin, and sends a scheduled Stop. Intermediate positions always use timed movement and a scheduled Stop, under either strategy.
+
+`HardwareEndstop` is opt-in for motors whose independent hardware endstops are known to work reliably. Every full open or close command uses `Up` or `Down` and observes the configured full directional travel time plus the margin, starting after the bridge successfully transmits the command through the SmartFriends session. Normal endpoint completion sends no automatic Stop. A new endpoint request is sent even when the stored estimate already says 0% or 100%, so it can reference the motor again. This strategy is suitable only when the motor itself will stop safely at both endpoints; do not assume every motor has suitable endstops.
+
+For example, a unidirectional Schellenberg roller shutter with tested independent endstops can be configured as follows. Measure and replace these example durations for the installed motor and load:
+
+```json
+[
+  {
+    "Id": 6726,
+    "Type": "cover",
+    "Class": "shutter",
+    "PositionTracking": {
+      "Mode": "Timed",
+      "OpenDurationSeconds": 17.77,
+      "CloseDurationSeconds": 17.72,
+      "EndstopMarginSeconds": 1.0,
+      "UpdateIntervalMilliseconds": 500,
+      "EndpointStrategy": "HardwareEndstop"
+    }
+  }
+]
+```
 
 Measure a motor by timing a full open run and a full close run separately, from an observed hardware endstop to the opposite endstop. Use several runs under normal load and choose representative durations. Keep the motor's physical endstop protection enabled. A successful SmartFriends command transmission does not prove that the motor moved or reached an endpoint.
+
+`HardwareEndstop` does not send an endpoint Stop when its observation timer expires, but the timer still determines when the bridge publishes an estimated endpoint. Radio delays between SmartFriends acknowledging a request and the motor beginning to move can make that estimate early; set the margin from observed behavior and retain working physical endstops as the safety mechanism.
 
 The `position_confidence` MQTT attribute and REST `confidence` field distinguish these cases:
 
 | Value | Meaning |
 | --- | --- |
 | `unknown` | No usable position estimate is available. |
-| `estimated` | Position is calculated from elapsed movement time and the configured travel duration. |
+| `estimated` | Position is calculated from elapsed movement time and the configured travel duration, or is set to the requested endpoint after its observation period. This is not sensor confirmation. |
 | `manually_corrected` | An operator set the position after checking the physical cover. |
 | `uncertain` | An interruption, ambiguous command result, or calibration change means the stored estimate may be stale. |
 
@@ -140,11 +167,13 @@ The bridge uses Home Assistant coordinates internally: 0 is closed and 100 is op
 
 Timed covers retain the existing discovery identity and device identifier. Mapping parameters for safe presentation fields such as `name`, `icon`, `entity_category`, and `entity_picture` are applied. Parameters that change command topics, position topics, payloads, or position templates are ignored for timed covers so the estimate remains in Home Assistant coordinates. Native mappings still use the full existing template and override behavior.
 
-The REST API exposes authenticated `GET /covers` and `GET /covers/{id}` snapshots. Authenticated `POST /set/{id}/{kind?}` accepts a JSON body such as `{"value":"up"}` and controls timed covers, including `up`, `down`, `stop`, and `position` commands. `POST /covers/{id}/position/{position}` records a manual correction without moving the motor; first stop and physically check the cover, then enter its observed position. `POST /covers/{id}/calibrate/open` or `/covers/{id}/calibrate/closed` explicitly runs the motor to that hardware endstop using the configured travel duration and margin. Calibration status records completion of the timed run and Stop transmission, not sensor-confirmed endpoint feedback.
+The REST API exposes authenticated `GET /covers` and `GET /covers/{id}` snapshots. Authenticated `POST /set/{id}/{kind?}` accepts a JSON body such as `{"value":"up"}` and controls timed covers, including `up`, `down`, `stop`, and `position` commands. `POST /covers/{id}/position/{position}` records a manual correction without moving the motor; first stop and physically check the cover, then enter its observed position. `POST /covers/{id}/calibrate/open` or `/covers/{id}/calibrate/closed` explicitly runs the motor toward that endpoint with the selected endpoint strategy. The calibration timestamp records completion of the timed observation (and, for `TimedStop`, Stop transmission); it is not sensor-confirmed endpoint feedback.
 
-Timed positions and travel-configuration fingerprints are stored atomically in `positions.json` under `Mqtt:DataPath`. Stationary estimates are restored after restart. An interrupted or uncertain operation is restored as uncertain and is never extrapolated across downtime or replayed. A change to tracking mode or measured durations invalidates the prior estimate. Use a manual correction after checking the cover or run an explicit endstop calibration before requesting an intermediate position.
+Timed positions and travel-configuration fingerprints are stored atomically in `positions.json` under `Mqtt:DataPath`. Stationary estimates are restored after restart. An interrupted or uncertain operation is restored as uncertain and is never extrapolated across downtime or replayed. Omitting `EndpointStrategy` continues to use `TimedStop` and retains the legacy fingerprint when other timing settings are unchanged. Changing between `TimedStop` and `HardwareEndstop` invalidates the prior estimate and calibration timestamp because endpoint timing and completion semantics differ. Correct the position after checking the cover or run an explicit endpoint calibration before requesting an intermediate position.
 
-The scheduler is independent of MQTT connectivity, so a broker outage does not cancel an in-progress timed stop. If the SmartFriends session disconnects during motion, the bridge marks the position uncertain and cancels its scheduled stop because it cannot guarantee transmission. It does not resume motion or replay commands when connectivity returns. A best-effort Stop is sent for active movement during graceful bridge shutdown; hardware endstops remain essential if the bridge, network, or box becomes unavailable.
+For migration, back up `deviceMap.json` and `positions.json`, then add `"EndpointStrategy": "HardwareEndstop"` only to covers whose endstops have been verified. On first startup, changed strategy fingerprints mark those covers uncertain; send an open or close reference command, or correct the position after checking it. To roll back, restore the backup or remove the property (which selects `TimedStop`); the strategy change invalidates the estimate again, so recheck or recalibrate before using intermediate positions.
+
+The scheduler is independent of MQTT connectivity, so a broker outage does not cancel an in-progress movement or observation. If the SmartFriends session disconnects during motion, the bridge marks the position uncertain and cancels the local completion operation. It does not resume motion or replay commands when connectivity returns. For `HardwareEndstop`, a motor may continue moving after the bridge loses its connection; its own endstops must stop it safely. Manual Stop remains available, including after an estimated endpoint state, and shutdown still sends a best-effort Stop for active movement.
 
 Timed positions are estimates and can drift due to motor latency, missed radio commands, nonlinear travel, load or temperature changes, physical remote-control actions, and network interruptions. SmartFriends may report command values without revealing when or how far a motor moved. A recent value matching a command sent by the bridge can be indistinguishable from a physical remote action and may not be detected as a separate movement. Recheck and correct the position when the estimate no longer matches the cover. Do not treat time-based estimation as a safety mechanism or as a replacement for motor endstops.
 

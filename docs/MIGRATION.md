@@ -22,6 +22,12 @@ The hardened native deployment separates:
 
 Copy the old `deviceMap.json` and `typeTemplate.json` into `/etc/smartfriends-bridge/`. Copy `positions.json` and `mqtt-state-topics.json` from the old `Mqtt:DataPath` into `/var/lib/smartfriends-bridge/`. Do not edit the cover IDs or position records during the copy. If the old service used another state format, keep the backup; never replace an unreadable new-format position file with an empty file.
 
+### Timed cover endpoint strategy
+
+Existing timed cover entries can omit `EndpointStrategy`; they continue to use `TimedStop`, and the legacy configuration fingerprint is retained when the timing values are unchanged. To opt in a cover with independently verified hardware endstops, add `"EndpointStrategy": "HardwareEndstop"` to that cover's `PositionTracking`. Back up `deviceMap.json` and `positions.json` first. The strategy change invalidates that cover's saved estimate and last calibration timestamp because the endpoint completion method changes. After startup, reference an endpoint or manually correct the position after checking the cover before requesting intermediate positions.
+
+To roll back, restore the backup or remove `EndpointStrategy` to return to `TimedStop`. That strategy change marks the estimate uncertain again. Recheck or recalibrate the cover before using intermediate position control. Interrupted movements are restored as uncertain and are never replayed after restart. A manual Stop remains available after reconnect.
+
 Configure the environment file with the existing SmartFriends account, host, API key and broker settings. The old hardcoded example MQTT password must not be reused. Set a new random `Rest__ApiKey` of at least 32 bytes and update Home Assistant or other REST clients to send it in an Authorization header. Keep the REST listener private or behind a TLS reverse proxy.
 
 ## REST control migration

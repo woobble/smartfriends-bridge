@@ -39,7 +39,29 @@ public sealed class CoverConfigurationLoaderTests
         Assert.Equal(22.8, cover.TimedSettings.CloseDurationSeconds);
         Assert.Equal(1, cover.TimedSettings.EndstopMarginSeconds);
         Assert.Equal(500, cover.TimedSettings.UpdateIntervalMilliseconds);
+        Assert.Equal(CoverEndpointStrategy.TimedStop, cover.TimedSettings.EndpointStrategy);
         Assert.Equal("Timed|24.5|22.8|1", cover.ConfigurationFingerprint);
+    }
+
+    [Fact]
+    public void ExplicitTimedStopRetainsTheLegacyFingerprintAndHardwareEndstopIsDistinct()
+    {
+        using var directory = new TemporaryDirectory();
+        var path = Path.Combine(directory.Path, CoverConfigurationLoader.DeviceMapFile);
+        File.WriteAllText(path, """
+            [{"Id":100,"Type":"cover","PositionTracking":{"Mode":"Timed","OpenDurationSeconds":17.77,"CloseDurationSeconds":17.72,"EndstopMarginSeconds":1,"EndpointStrategy":"TimedStop"}}]
+            """);
+        var timedStop = Assert.Single(new CoverConfigurationLoader(NullLogger.Instance).Load(directory.Path).Values);
+        File.WriteAllText(path, """
+            [{"Id":100,"Type":"cover","PositionTracking":{"Mode":"Timed","OpenDurationSeconds":17.77,"CloseDurationSeconds":17.72,"EndstopMarginSeconds":1,"EndpointStrategy":"HardwareEndstop"}}]
+            """);
+        var hardwareEndstop = Assert.Single(new CoverConfigurationLoader(NullLogger.Instance).Load(directory.Path).Values);
+
+        Assert.Equal("Timed|17.77|17.72|1", timedStop.ConfigurationFingerprint);
+        Assert.Equal(CoverEndpointStrategy.TimedStop, timedStop.TimedSettings!.EndpointStrategy);
+        Assert.True(hardwareEndstop.IsValidTimed);
+        Assert.Equal(CoverEndpointStrategy.HardwareEndstop, hardwareEndstop.TimedSettings!.EndpointStrategy);
+        Assert.NotEqual(timedStop.ConfigurationFingerprint, hardwareEndstop.ConfigurationFingerprint);
     }
 
     [Theory]
@@ -68,6 +90,37 @@ public sealed class CoverConfigurationLoaderTests
         Assert.True(cover.IsManaged);
         Assert.Contains("Device 100", cover.Error);
         Assert.Contains(messagePart, cover.Error);
+    }
+
+    [Theory]
+    [InlineData("\"Unknown\"")]
+    [InlineData("17")]
+    public void UnsupportedEndpointStrategyIsRejectedWithAnActionableError(string endpointStrategy)
+    {
+        using var directory = new TemporaryDirectory();
+        File.WriteAllText(Path.Combine(directory.Path, CoverConfigurationLoader.DeviceMapFile),
+            $"[{{\"Id\":100,\"Type\":\"cover\",\"PositionTracking\":{{\"Mode\":\"Timed\",\"OpenDurationSeconds\":10,\"CloseDurationSeconds\":12,\"EndpointStrategy\":{endpointStrategy}}}}}]");
+
+        var cover = Assert.Single(new CoverConfigurationLoader(NullLogger.Instance).Load(directory.Path).Values);
+
+        Assert.False(cover.IsValidTimed);
+        Assert.Contains("EndpointStrategy", cover.Error);
+        Assert.Contains("TimedStop", cover.Error);
+        Assert.Contains("HardwareEndstop", cover.Error);
+    }
+
+    [Fact]
+    public void HardwareEndstopIsRejectedForNativeTracking()
+    {
+        using var directory = new TemporaryDirectory();
+        File.WriteAllText(Path.Combine(directory.Path, CoverConfigurationLoader.DeviceMapFile), """
+            [{"Id":100,"Type":"cover","PositionTracking":{"Mode":"Native","EndpointStrategy":"HardwareEndstop"}}]
+            """);
+
+        var cover = Assert.Single(new CoverConfigurationLoader(NullLogger.Instance).Load(directory.Path).Values);
+
+        Assert.Contains("requires PositionTracking.Mode='Timed'", cover.Error);
+        Assert.True(cover.IsManaged);
     }
 
     [Fact]

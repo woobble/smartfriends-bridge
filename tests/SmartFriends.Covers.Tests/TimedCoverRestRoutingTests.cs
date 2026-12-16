@@ -21,7 +21,7 @@ public sealed class TimedCoverRestRoutingTests
     {
         using var directory = new TemporaryDirectory();
         File.WriteAllText(Path.Combine(directory.Path, CoverConfigurationLoader.DeviceMapFile), """
-            [{"Id":100,"Type":"cover","PositionTracking":{"Mode":"Timed","OpenDurationSeconds":10,"CloseDurationSeconds":12,"EndstopMarginSeconds":0}}]
+            [{"Id":100,"Type":"cover","PositionTracking":{"Mode":"Timed","OpenDurationSeconds":10,"CloseDurationSeconds":12,"EndstopMarginSeconds":0,"EndpointStrategy":"HardwareEndstop"}}]
             """);
         var fakeCoverSession = new FakeCoverSession([100]);
         await using var coordinator = new TimedCoverCoordinator(fakeCoverSession,
@@ -41,6 +41,10 @@ public sealed class TimedCoverRestRoutingTests
         Assert.True(await controller.Set(100, "position", "75", TestContext.Current.CancellationToken));
         Assert.Equal((100, "rollingShutter", "Up"), Assert.Single(fakeCoverSession.Commands));
         Assert.Equal(CoverMotionState.Opening, coordinator.GetState(100)!.Motion);
+        Assert.True(await controller.Set(100, null, "Up", TestContext.Current.CancellationToken));
+        Assert.Equal([(100, "rollingShutter", "Up"), (100, "rollingShutter", "Up")],
+            fakeCoverSession.Commands);
+        Assert.Equal(100, coordinator.GetState(100)!.TargetPosition);
 
         var visibleCovers = Assert.Single(controller.Covers());
         Assert.Equal(100, visibleCovers.DeviceId);
@@ -49,7 +53,7 @@ public sealed class TimedCoverRestRoutingTests
 
         var invalidCorrection = await controller.CorrectCoverPosition(100, "101", TestContext.Current.CancellationToken);
         Assert.IsType<Microsoft.AspNetCore.Mvc.BadRequestObjectResult>(invalidCorrection);
-        Assert.Single(fakeCoverSession.Commands);
+        Assert.Equal(2, fakeCoverSession.Commands.Count);
     }
 
     private sealed class NoopClient : IClient

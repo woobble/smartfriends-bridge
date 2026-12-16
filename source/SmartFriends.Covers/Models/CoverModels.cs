@@ -6,6 +6,18 @@ public enum CoverTrackingMode
     Timed
 }
 
+public enum CoverEndpointStrategy
+{
+    TimedStop,
+    HardwareEndstop
+}
+
+public enum MovementTerminationPolicy
+{
+    ScheduledStop,
+    HardwareEndstopObservation
+}
+
 public enum CoverMotionState
 {
     Unknown,
@@ -37,6 +49,7 @@ public sealed record TimedCoverSettings(
     double CloseDurationSeconds,
     double EndstopMarginSeconds,
     int UpdateIntervalMilliseconds,
+    CoverEndpointStrategy EndpointStrategy,
     string ConfigurationFingerprint);
 
 public sealed record CoverDeviceConfiguration(

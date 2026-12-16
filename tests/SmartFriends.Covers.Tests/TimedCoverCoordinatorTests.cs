@@ -204,7 +204,7 @@ public sealed class TimedCoverCoordinatorTests
     public async Task ShutdownSendsBestEffortStopForActiveMotionAndPersistsUncertainty()
     {
         using var directory = new TemporaryDirectory();
-        WriteMap(directory.Path, [100]);
+        WriteMap(directory.Path, [100], endpointStrategy: "HardwareEndstop");
         var time = new ManualTimeProvider();
         var session = new FakeCoverSession([100]);
         await using var coordinator = CreateCoordinator(directory.Path, session, time);
@@ -437,12 +437,414 @@ public sealed class TimedCoverCoordinatorTests
         Assert.Equal(CoverMotionState.Uncertain, coordinator.GetState(100)!.Motion);
     }
 
+    [Fact]
+    public async Task HardwareEndstopUsesFullTravelAndCompletesWithoutAutomaticStop()
+    {
+        using var directory = new TemporaryDirectory();
+        WriteMap(directory.Path, [100], openSeconds: 10, closeSeconds: 12,
+            endpointStrategy: "HardwareEndstop", endstopMarginSeconds: 1);
+        var time = new ManualTimeProvider();
+        var session = new FakeCoverSession([100]);
+        await using var coordinator = CreateCoordinator(directory.Path, session, time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.True(await coordinator.CorrectPositionAsync(100, 40, TestContext.Current.CancellationToken));
+
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Open", TestContext.Current.CancellationToken));
+        Assert.Equal(["Up"], session.Commands.Select(x => x.Command));
+        Assert.Equal(100, coordinator.GetState(100)!.TargetPosition);
+
+        time.Advance(TimeSpan.FromSeconds(10.99));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.LastUpdated == time.GetUtcNow());
+        Assert.Equal(CoverMotionState.Opening, coordinator.GetState(100)!.Motion);
+        Assert.DoesNotContain(session.Commands, x => x.Command == "Stop");
+        time.Advance(TimeSpan.FromMilliseconds(10));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Open);
+
+        var opened = coordinator.GetState(100)!;
+        Assert.Equal(100, opened.Position);
+        Assert.Equal(CoverPositionConfidence.Estimated, opened.Confidence);
+        Assert.Null(opened.TargetPosition);
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Close", TestContext.Current.CancellationToken));
+        Assert.Equal(["Up", "Down"], session.Commands.Select(x => x.Command));
+        time.Advance(TimeSpan.FromSeconds(13));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Closed);
+
+        var closed = coordinator.GetState(100)!;
+        Assert.Equal(0, closed.Position);
+        Assert.Equal(CoverPositionConfidence.Estimated, closed.Confidence);
+        Assert.Null(closed.TargetPosition);
+        Assert.DoesNotContain(session.Commands, x => x.Command == "Stop");
+        Assert.True(await coordinator.CorrectPositionAsync(100, 50, TestContext.Current.CancellationToken));
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Close", TestContext.Current.CancellationToken));
+        time.Advance(TimeSpan.FromSeconds(13));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Closed);
+        Assert.Equal(0, coordinator.GetState(100)!.Position);
+        Assert.DoesNotContain(session.Commands, x => x.Command == "Stop");
+        var persisted = await new PositionStateStore(directory.Path, NullLogger.Instance).LoadAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(CoverMotionState.Closed, persisted.Devices[100].Motion);
+        Assert.Equal(CoverPositionConfidence.Estimated, persisted.Devices[100].Confidence);
+        Assert.Null(persisted.Devices[100].TargetPosition);
+    }
+
+    [Fact]
+    public async Task HardwareEndstopReferencesStationaryEndpointsAndAppliesToPositionAndCalibrationCommands()
+    {
+        using var directory = new TemporaryDirectory();
+        WriteMap(directory.Path, [100], openSeconds: 2, closeSeconds: 3,
+            endpointStrategy: "HardwareEndstop", endstopMarginSeconds: 1);
+        var time = new ManualTimeProvider();
+        var session = new FakeCoverSession([100]);
+        await using var coordinator = CreateCoordinator(directory.Path, session, time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.True(await coordinator.CorrectPositionAsync(100, 100, TestContext.Current.CancellationToken));
+
+        Assert.True(await coordinator.HandleCommandAsync(100, "position", "100", TestContext.Current.CancellationToken));
+        Assert.True(await coordinator.CalibrateToEndstopAsync(100, CoverEndpoint.Open, TestContext.Current.CancellationToken));
+        Assert.Equal(["Up", "Up"], session.Commands.Select(x => x.Command));
+        time.Advance(TimeSpan.FromSeconds(3));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Open
+            && coordinator.GetState(100)!.LastEndstopCalibration != null);
+        Assert.Equal(CoverPositionConfidence.Estimated, coordinator.GetState(100)!.Confidence);
+
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Up", TestContext.Current.CancellationToken));
+        Assert.Equal(["Up", "Up", "Up"], session.Commands.Select(x => x.Command));
+        Assert.Equal(CoverMotionState.Opening, coordinator.GetState(100)!.Motion);
+        time.Advance(TimeSpan.FromSeconds(3));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Open);
+
+        Assert.True(await coordinator.HandleCommandAsync(100, "position", "0", TestContext.Current.CancellationToken));
+        Assert.Equal(["Up", "Up", "Up", "Down"], session.Commands.Select(x => x.Command));
+        time.Advance(TimeSpan.FromSeconds(4));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Closed);
+        Assert.Equal(0, coordinator.GetState(100)!.Position);
+        var priorCalibration = coordinator.GetState(100)!.LastEndstopCalibration;
+        Assert.True(await coordinator.CalibrateToEndstopAsync(100, CoverEndpoint.Closed, TestContext.Current.CancellationToken));
+        Assert.Equal(["Up", "Up", "Up", "Down", "Down"], session.Commands.Select(x => x.Command));
+        time.Advance(TimeSpan.FromSeconds(4));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Closed
+            && coordinator.GetState(100)!.LastEndstopCalibration is DateTimeOffset calibration
+            && (priorCalibration == null || calibration > priorCalibration.Value));
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Down", TestContext.Current.CancellationToken));
+        Assert.Equal(["Up", "Up", "Up", "Down", "Down", "Down"], session.Commands.Select(x => x.Command));
+        time.Advance(TimeSpan.FromSeconds(4));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Closed);
+        Assert.DoesNotContain(session.Commands, x => x.Command == "Stop");
+    }
+
+    [Fact]
+    public async Task HardwareEndpointFromUnknownAndUncertainPositionsDoesNotInventAStartingEstimate()
+    {
+        using var directory = new TemporaryDirectory();
+        WriteMap(directory.Path, [100, 101], openSeconds: 2, closeSeconds: 3,
+            endpointStrategy: "HardwareEndstop", endstopMarginSeconds: 1);
+        var setting = new CoverConfigurationLoader(NullLogger.Instance).Load(directory.Path)[101].TimedSettings!;
+        await new PositionStateStore(directory.Path, NullLogger.Instance).SaveAsync(101,
+            new PersistedCoverState(55, CoverMotionState.Uncertain, CoverPositionConfidence.Uncertain,
+                null, null, null, DateTimeOffset.UnixEpoch), setting.ConfigurationFingerprint,
+            TestContext.Current.CancellationToken);
+        var time = new ManualTimeProvider();
+        var session = new FakeCoverSession([100, 101]);
+        await using var coordinator = CreateCoordinator(directory.Path, session, time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Open", TestContext.Current.CancellationToken));
+        Assert.True(await coordinator.HandleCommandAsync(101, null, "Close", TestContext.Current.CancellationToken));
+        Assert.Null(coordinator.GetState(100)!.Position);
+        Assert.Null(coordinator.GetState(101)!.Position);
+        Assert.DoesNotContain(session.Commands, x => x.Command == "Stop");
+
+        time.Advance(TimeSpan.FromSeconds(4));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Open
+            && coordinator.GetState(101)!.Motion == CoverMotionState.Closed);
+        Assert.Equal((100d, CoverPositionConfidence.Estimated),
+            (coordinator.GetState(100)!.Position, coordinator.GetState(100)!.Confidence));
+        Assert.Equal((0d, CoverPositionConfidence.Estimated),
+            (coordinator.GetState(101)!.Position, coordinator.GetState(101)!.Confidence));
+        Assert.Equal(["Up", "Down"], session.Commands.Select(x => x.Command));
+        Assert.DoesNotContain(session.Commands, x => x.Command == "Stop");
+    }
+
+    [Fact]
+    public async Task SwitchingBetweenHardwareEndpointsAndIntermediateTargetsChangesTerminationPolicy()
+    {
+        using var directory = new TemporaryDirectory();
+        WriteMap(directory.Path, [100], openSeconds: 10, closeSeconds: 12,
+            endpointStrategy: "HardwareEndstop");
+        var time = new ManualTimeProvider();
+        var session = new FakeCoverSession([100]);
+        await using var coordinator = CreateCoordinator(directory.Path, session, time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.True(await coordinator.CorrectPositionAsync(100, 0, TestContext.Current.CancellationToken));
+
+        Assert.True(await coordinator.HandleCommandAsync(100, "position", "40", TestContext.Current.CancellationToken));
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Open", TestContext.Current.CancellationToken));
+        Assert.Equal(["Up", "Up"], session.Commands.Select(x => x.Command));
+        time.Advance(TimeSpan.FromSeconds(3));
+        Assert.DoesNotContain(session.Commands, x => x.Command == "Stop");
+        time.Advance(TimeSpan.FromSeconds(7));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Open);
+        Assert.DoesNotContain(session.Commands, x => x.Command == "Stop");
+
+        Assert.True(await coordinator.CorrectPositionAsync(100, 0, TestContext.Current.CancellationToken));
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Open", TestContext.Current.CancellationToken));
+        time.Advance(TimeSpan.FromSeconds(2));
+        Assert.True(await coordinator.HandleCommandAsync(100, "position", "80", TestContext.Current.CancellationToken));
+        time.Advance(TimeSpan.FromSeconds(5));
+        Assert.DoesNotContain(session.Commands, x => x.Command == "Stop");
+        time.Advance(TimeSpan.FromSeconds(1));
+        await WaitUntilAsync(() => session.Commands.Count(x => x.Command == "Stop") == 1);
+        Assert.Equal(CoverMotionState.Stopped, coordinator.GetState(100)!.Motion);
+        Assert.Equal(80, coordinator.GetState(100)!.Position);
+    }
+
+    [Fact]
+    public async Task HardwareObservationStartsAfterSuccessfulTransmissionAndInProgressStateIsPersistedFirst()
+    {
+        using var directory = new TemporaryDirectory();
+        WriteMap(directory.Path, [100], openSeconds: 10, closeSeconds: 12,
+            endpointStrategy: "HardwareEndstop", endstopMarginSeconds: 1);
+        var time = new ManualTimeProvider();
+        var persistedBeforeSend = false;
+        var session = new FakeCoverSession([100])
+        {
+            SendHandler = (_, _, command, _) =>
+            {
+                if (command == "Up")
+                {
+                    var state = Newtonsoft.Json.Linq.JObject.Parse(
+                        File.ReadAllText(Path.Combine(directory.Path, PositionStateStore.FileName)));
+                    persistedBeforeSend = state["Devices"]!["100"]!.Value<string>("Movement") == "Opening"
+                        && state["Devices"]!["100"]!.Value<double?>("TargetPosition") == 100;
+                    time.Advance(TimeSpan.FromSeconds(8));
+                }
+                return Task.FromResult(true);
+            }
+        };
+        await using var coordinator = CreateCoordinator(directory.Path, session, time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.True(await coordinator.CorrectPositionAsync(100, 25, TestContext.Current.CancellationToken));
+
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Open", TestContext.Current.CancellationToken));
+        Assert.True(persistedBeforeSend);
+        Assert.Equal(25, coordinator.GetState(100)!.Position);
+        time.Advance(TimeSpan.FromSeconds(10.99));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.LastUpdated == time.GetUtcNow());
+        Assert.Equal(CoverMotionState.Opening, coordinator.GetState(100)!.Motion);
+        Assert.DoesNotContain(session.Commands, x => x.Command == "Stop");
+        time.Advance(TimeSpan.FromMilliseconds(10));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Open);
+        Assert.Equal(["Up"], session.Commands.Select(x => x.Command));
+    }
+
+    [Fact]
+    public async Task ManualStopIsTransmittedDuringAndAfterHardwareEndpointObservation()
+    {
+        using var directory = new TemporaryDirectory();
+        WriteMap(directory.Path, [100], openSeconds: 2, closeSeconds: 3,
+            endpointStrategy: "HardwareEndstop", endstopMarginSeconds: 1);
+        var time = new ManualTimeProvider();
+        var session = new FakeCoverSession([100]);
+        await using var coordinator = CreateCoordinator(directory.Path, session, time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Up", TestContext.Current.CancellationToken));
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Stop", TestContext.Current.CancellationToken));
+        Assert.Equal(["Up", "Stop"], session.Commands.Select(x => x.Command));
+        Assert.Equal(CoverMotionState.Uncertain, coordinator.GetState(100)!.Motion);
+        time.Advance(TimeSpan.FromSeconds(3));
+        Assert.DoesNotContain(session.Commands.Skip(2), x => x.Command == "Stop");
+
+        Assert.True(await coordinator.CorrectPositionAsync(100, 100, TestContext.Current.CancellationToken));
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Open", TestContext.Current.CancellationToken));
+        time.Advance(TimeSpan.FromSeconds(3));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Open);
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Stop", TestContext.Current.CancellationToken));
+        Assert.Equal(["Up", "Stop", "Up", "Stop"], session.Commands.Select(x => x.Command));
+        Assert.Equal(CoverMotionState.Uncertain, coordinator.GetState(100)!.Motion);
+    }
+
+    [Fact]
+    public async Task HardwareEndpointDirectionReversalsSupersedeThePriorObservation()
+    {
+        using var directory = new TemporaryDirectory();
+        WriteMap(directory.Path, [100], openSeconds: 2, closeSeconds: 3,
+            endpointStrategy: "HardwareEndstop", endstopMarginSeconds: 1);
+        var time = new ManualTimeProvider();
+        var session = new FakeCoverSession([100]);
+        await using var coordinator = CreateCoordinator(directory.Path, session, time);
+        await coordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.True(await coordinator.CorrectPositionAsync(100, 20, TestContext.Current.CancellationToken));
+
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Up", TestContext.Current.CancellationToken));
+        time.Advance(TimeSpan.FromMilliseconds(500));
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Down", TestContext.Current.CancellationToken));
+        Assert.Equal(["Up", "Down"], session.Commands.Select(x => x.Command));
+        time.Advance(TimeSpan.FromSeconds(4));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Closed);
+
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Down", TestContext.Current.CancellationToken));
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.True(await coordinator.HandleCommandAsync(100, null, "Up", TestContext.Current.CancellationToken));
+        Assert.Equal(["Up", "Down", "Down", "Up"], session.Commands.Select(x => x.Command));
+        time.Advance(TimeSpan.FromSeconds(3));
+        await WaitUntilAsync(() => coordinator.GetState(100)!.Motion == CoverMotionState.Open);
+        Assert.DoesNotContain(session.Commands, x => x.Command == "Stop");
+    }
+
+    [Fact]
+    public async Task HardwareEndpointTransmissionFailureAndAmbiguousCancellationRemainUncertain()
+    {
+        using var directory = new TemporaryDirectory();
+        WriteMap(directory.Path, [100], endpointStrategy: "HardwareEndstop");
+        var failedSession = new FakeCoverSession([100])
+        {
+            SendHandler = (_, _, _, _) => Task.FromResult(false)
+        };
+        await using (var failedCoordinator = CreateCoordinator(directory.Path, failedSession, new ManualTimeProvider()))
+        {
+            await failedCoordinator.StartAsync(TestContext.Current.CancellationToken);
+            Assert.False(await failedCoordinator.HandleCommandAsync(100, null, "Up", TestContext.Current.CancellationToken));
+            Assert.Equal(CoverMotionState.Uncertain, failedCoordinator.GetState(100)!.Motion);
+            Assert.Null(failedCoordinator.GetState(100)!.Position);
+            Assert.DoesNotContain(failedSession.Commands, x => x.Command == "Stop");
+        }
+
+        var enteredTransmission = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelSession = new FakeCoverSession([100])
+        {
+            SendHandler = async (_, _, _, cancellationToken) =>
+            {
+                enteredTransmission.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                return true;
+            }
+        };
+        await using var cancelCoordinator = CreateCoordinator(directory.Path, cancelSession, new ManualTimeProvider());
+        await cancelCoordinator.StartAsync(TestContext.Current.CancellationToken);
+        using var cancellation = new CancellationTokenSource();
+        var request = cancelCoordinator.HandleCommandAsync(100, null, "Down", cancellation.Token);
+        await enteredTransmission.Task.WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
+
+        Assert.Equal(CoverMotionState.Uncertain, cancelCoordinator.GetState(100)!.Motion);
+        Assert.Null(cancelCoordinator.GetState(100)!.Position);
+        Assert.Equal(["Down"], cancelSession.Commands.Select(x => x.Command));
+        Assert.DoesNotContain(cancelSession.Commands, x => x.Command == "Stop");
+    }
+
+    [Fact]
+    public async Task HardwareSessionLossAndRestartDoNotCompleteOrReplayAnInterruptedEndpoint()
+    {
+        using var directory = new TemporaryDirectory();
+        WriteMap(directory.Path, [100], endpointStrategy: "HardwareEndstop");
+        var time = new ManualTimeProvider();
+        var session = new FakeCoverSession([100]);
+        await using (var coordinator = CreateCoordinator(directory.Path, session, time))
+        {
+            await coordinator.StartAsync(TestContext.Current.CancellationToken);
+            Assert.True(await coordinator.HandleCommandAsync(100, null, "Up", TestContext.Current.CancellationToken));
+            time.Advance(TimeSpan.FromSeconds(2));
+            session.SetReady(false);
+            Assert.Equal(CoverMotionState.Uncertain, coordinator.GetState(100)!.Motion);
+            Assert.Contains("hardware-endstop observation", coordinator.GetState(100)!.Diagnostic);
+            session.SetReady(true);
+            time.Advance(TimeSpan.FromSeconds(20));
+            Assert.Equal(CoverMotionState.Uncertain, coordinator.GetState(100)!.Motion);
+            Assert.Equal(["Up"], session.Commands.Select(x => x.Command));
+        }
+
+        var restartedSession = new FakeCoverSession([100]);
+        await using var restarted = CreateCoordinator(directory.Path, restartedSession, new ManualTimeProvider());
+        await restarted.StartAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(CoverMotionState.Uncertain, restarted.GetState(100)!.Motion);
+        Assert.Equal(CoverPositionConfidence.Uncertain, restarted.GetState(100)!.Confidence);
+        Assert.Empty(restartedSession.Commands);
+    }
+
+    [Fact]
+    public async Task HardwareEndpointPersistenceFailuresPreventTransmissionOrLeaveCompletionUncertain()
+    {
+        using var beforeDirectory = new TemporaryDirectory();
+        WriteMap(beforeDirectory.Path, [100], endpointStrategy: "HardwareEndstop");
+        var beforeSession = new FakeCoverSession([100]);
+        await using (var beforeCoordinator = CreateCoordinator(beforeDirectory.Path, beforeSession, new ManualTimeProvider()))
+        {
+            await beforeCoordinator.StartAsync(TestContext.Current.CancellationToken);
+            var positionFile = Path.Combine(beforeDirectory.Path, PositionStateStore.FileName);
+            File.Delete(positionFile);
+            Directory.CreateDirectory(positionFile);
+
+            Assert.False(await beforeCoordinator.HandleCommandAsync(100, null, "Up", TestContext.Current.CancellationToken));
+            Assert.Empty(beforeSession.Commands);
+            Assert.Equal(CoverMotionState.Unknown, beforeCoordinator.GetState(100)!.Motion);
+        }
+
+        using var completionDirectory = new TemporaryDirectory();
+        WriteMap(completionDirectory.Path, [100], openSeconds: 1, endpointStrategy: "HardwareEndstop");
+        var completionTime = new ManualTimeProvider();
+        var completionSession = new FakeCoverSession([100]);
+        await using var completionCoordinator = CreateCoordinator(completionDirectory.Path, completionSession, completionTime);
+        await completionCoordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.True(await completionCoordinator.HandleCommandAsync(100, null, "Up", TestContext.Current.CancellationToken));
+        var completedPath = Path.Combine(completionDirectory.Path, PositionStateStore.FileName);
+        File.Delete(completedPath);
+        Directory.CreateDirectory(completedPath);
+
+        completionTime.Advance(TimeSpan.FromSeconds(1));
+        await WaitUntilAsync(() => completionCoordinator.GetState(100)!.Motion == CoverMotionState.Uncertain);
+        Assert.Equal(CoverPositionConfidence.Uncertain, completionCoordinator.GetState(100)!.Confidence);
+        Assert.Equal(["Up", "Stop"], completionSession.Commands.Select(x => x.Command));
+    }
+
+    [Fact]
+    public async Task ChangingEndpointStrategyInvalidatesEstimatesButLegacyTimedStopFingerprintRemainsCompatible()
+    {
+        using var directory = new TemporaryDirectory();
+        WriteMap(directory.Path, [100], openSeconds: 10, closeSeconds: 12);
+        var priorSettings = new CoverConfigurationLoader(NullLogger.Instance).Load(directory.Path)[100].TimedSettings!;
+        await new PositionStateStore(directory.Path, NullLogger.Instance).SaveAsync(100,
+            new PersistedCoverState(65, CoverMotionState.Stopped, CoverPositionConfidence.Estimated,
+                null, null, DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch), priorSettings.ConfigurationFingerprint,
+            TestContext.Current.CancellationToken);
+
+        WriteMap(directory.Path, [100], openSeconds: 10, closeSeconds: 12, endpointStrategy: "HardwareEndstop");
+        var hardwareCoordinator = CreateCoordinator(directory.Path, new FakeCoverSession([100]), new ManualTimeProvider());
+        await using (hardwareCoordinator)
+        {
+            await hardwareCoordinator.StartAsync(TestContext.Current.CancellationToken);
+            Assert.Equal(CoverMotionState.Uncertain, hardwareCoordinator.GetState(100)!.Motion);
+            Assert.Equal(CoverPositionConfidence.Uncertain, hardwareCoordinator.GetState(100)!.Confidence);
+            Assert.Null(hardwareCoordinator.GetState(100)!.LastEndstopCalibration);
+        }
+
+        using var legacyDirectory = new TemporaryDirectory();
+        WriteMap(legacyDirectory.Path, [100], openSeconds: 10, closeSeconds: 12);
+        var legacySettings = new CoverConfigurationLoader(NullLogger.Instance).Load(legacyDirectory.Path)[100].TimedSettings!;
+        await new PositionStateStore(legacyDirectory.Path, NullLogger.Instance).SaveAsync(100,
+            new PersistedCoverState(65, CoverMotionState.Stopped, CoverPositionConfidence.Estimated,
+                null, null, null, DateTimeOffset.UnixEpoch), legacySettings.ConfigurationFingerprint,
+            TestContext.Current.CancellationToken);
+        WriteMap(legacyDirectory.Path, [100], openSeconds: 10, closeSeconds: 12, endpointStrategy: "TimedStop");
+        await using var legacyCoordinator = CreateCoordinator(legacyDirectory.Path, new FakeCoverSession([100]), new ManualTimeProvider());
+        await legacyCoordinator.StartAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(65, legacyCoordinator.GetState(100)!.Position);
+        Assert.Equal(CoverPositionConfidence.Estimated, legacyCoordinator.GetState(100)!.Confidence);
+    }
+
     private static TimedCoverCoordinator CreateCoordinator(string dataPath, FakeCoverSession session, TimeProvider time) =>
         new(session, new PositionStateStore(dataPath, NullLogger.Instance),
             new CoverConfigurationLoader(NullLogger.Instance), dataPath,
             NullLogger<TimedCoverCoordinator>.Instance, time);
 
-    private static void WriteMap(string dataPath, IEnumerable<int> ids, double openSeconds = 10, double closeSeconds = 12)
+    private static void WriteMap(
+        string dataPath,
+        IEnumerable<int> ids,
+        double openSeconds = 10,
+        double closeSeconds = 12,
+        string? endpointStrategy = null,
+        double endstopMarginSeconds = 0)
     {
         var entries = new JArray(ids.Select(id => new JObject
         {
@@ -454,10 +856,15 @@ public sealed class TimedCoverCoordinatorTests
                 ["Mode"] = "Timed",
                 ["OpenDurationSeconds"] = openSeconds,
                 ["CloseDurationSeconds"] = closeSeconds,
-                ["EndstopMarginSeconds"] = 0,
+                ["EndstopMarginSeconds"] = endstopMarginSeconds,
                 ["UpdateIntervalMilliseconds"] = 500
             }
         }));
+        if (endpointStrategy != null)
+        {
+            foreach (var entry in entries)
+                ((JObject)entry["PositionTracking"]!)["EndpointStrategy"] = endpointStrategy;
+        }
         File.WriteAllText(Path.Combine(dataPath, CoverConfigurationLoader.DeviceMapFile), entries.ToString());
     }
 
